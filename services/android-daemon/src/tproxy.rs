@@ -452,59 +452,33 @@ fn build_family_rules(
 
     if is_v6 {
         cmds.push(NetCommand::new(tool, ["-w", "-t", "mangle", "-N", CHAIN_DNS]));
-        cmds.push(NetCommand::new(
+        push_dns_rules(
+            cmds,
             tool,
-            ["-w", "-t", "mangle", "-A", CHAIN_DNS, "-m", "mark", "--mark", self_mark, "-j", "RETURN"],
-        ));
-        for uid in SYSTEM_BYPASS_UIDS {
-            let uid_s = uid.to_string();
-            cmds.push(NetCommand::new(
-                tool,
-                ["-w", "-t", "mangle", "-A", CHAIN_DNS, "-m", "owner", "--uid-owner", &uid_s, "-j", "RETURN"],
-            ));
-        }
-        for proto in ["udp", "tcp"] {
-            cmds.push(NetCommand::new(
-                tool,
-                [
-                    "-w", "-t", "mangle", "-A", CHAIN_DNS, "-p", proto, "--dport", "53",
-                    "-j", "TPROXY", "--on-ip", local_ip, "--on-port", dns_port, "--tproxy-mark", &tproxy_mark_mask,
-                ],
-            ));
-        }
+            "mangle",
+            &spec.access_control,
+            self_mark,
+            true,
+            dns_port,
+            &tproxy_mark_mask,
+        );
         cmds.push(NetCommand::new(
             tool,
             ["-w", "-t", "mangle", "-A", "OUTPUT", "-j", CHAIN_DNS],
         ));
-        if spec.share_hotspot {
-            cmds.push(NetCommand::new(
-                tool,
-                ["-w", "-t", "mangle", "-A", "PREROUTING", "-j", CHAIN_DNS],
-            ));
-        }
         return;
     }
     cmds.push(NetCommand::new(tool, ["-w", "-t", "nat", "-N", CHAIN_DNS]));
-    cmds.push(NetCommand::new(
+    push_dns_rules(
+        cmds,
         tool,
-        ["-w", "-t", "nat", "-A", CHAIN_DNS, "-m", "mark", "--mark", self_mark, "-j", "RETURN"],
-    ));
-    for uid in SYSTEM_BYPASS_UIDS {
-        let uid_s = uid.to_string();
-        cmds.push(NetCommand::new(
-            tool,
-            ["-w", "-t", "nat", "-A", CHAIN_DNS, "-m", "owner", "--uid-owner", &uid_s, "-j", "RETURN"],
-        ));
-    }
-    for proto in ["udp", "tcp"] {
-        cmds.push(NetCommand::new(
-            tool,
-            [
-                "-w", "-t", "nat", "-A", CHAIN_DNS, "-p", proto, "--dport", "53",
-                "-j", "REDIRECT", "--to-ports", dns_port,
-            ],
-        ));
-    }
+        "nat",
+        &spec.access_control,
+        self_mark,
+        false,
+        dns_port,
+        &tproxy_mark_mask,
+    );
     cmds.push(NetCommand::new(
         tool,
         ["-w", "-t", "nat", "-A", "OUTPUT", "-j", CHAIN_DNS],
@@ -514,6 +488,66 @@ fn build_family_rules(
             tool,
             ["-w", "-t", "nat", "-A", "PREROUTING", "-j", CHAIN_DNS],
         ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_dns_rules(
+    cmds: &mut Vec<NetCommand>,
+    tool: &str,
+    table: &str,
+    ac: &AccessControl,
+    self_mark: &str,
+    is_v6: bool,
+    dns_port: &str,
+    tproxy_mark_mask: &str,
+) {
+    let push = |cmds: &mut Vec<NetCommand>, extra: Vec<String>| {
+        let mut args = vec![
+            "-w".to_string(), "-t".to_string(), table.to_string(), "-A".to_string(), CHAIN_DNS.to_string(),
+        ];
+        args.extend(extra);
+        cmds.push(NetCommand::new(tool, args));
+    };
+    push(cmds, vec!["-m", "mark", "--mark", self_mark, "-j", "RETURN"].into_iter().map(String::from).collect());
+    for uid in SYSTEM_BYPASS_UIDS {
+        push(cmds, vec!["-m", "owner", "--uid-owner", &uid.to_string(), "-j", "RETURN"].into_iter().map(String::from).collect());
+    }
+    let redirect_for = |uid: Option<u32>, proto: &str| -> Vec<String> {
+        let mut a: Vec<String> = Vec::new();
+        if let Some(u) = uid {
+            a.extend(["-m", "owner", "--uid-owner", &u.to_string()].into_iter().map(String::from));
+        }
+        a.extend(["-p", proto, "--dport", "53"].into_iter().map(String::from));
+        if is_v6 {
+            a.extend(["-j", "TPROXY", "--on-port", dns_port, "--tproxy-mark", tproxy_mark_mask].into_iter().map(String::from));
+        } else {
+            a.extend(["-j", "REDIRECT", "--to-ports", dns_port].into_iter().map(String::from));
+        }
+        a
+    };
+    match ac.mode {
+        AccessControlMode::All => {
+            for proto in ["udp", "tcp"] {
+                push(cmds, redirect_for(None, proto));
+            }
+        }
+        AccessControlMode::Whitelist => {
+            for uid in &ac.uids {
+                for proto in ["udp", "tcp"] {
+                    push(cmds, redirect_for(Some(*uid), proto));
+                }
+            }
+            push(cmds, vec!["-j", "RETURN"].into_iter().map(String::from).collect());
+        }
+        AccessControlMode::Blacklist => {
+            for uid in &ac.uids {
+                push(cmds, vec!["-m", "owner", "--uid-owner", &uid.to_string(), "-j", "RETURN"].into_iter().map(String::from).collect());
+            }
+            for proto in ["udp", "tcp"] {
+                push(cmds, redirect_for(None, proto));
+            }
+        }
     }
 }
 

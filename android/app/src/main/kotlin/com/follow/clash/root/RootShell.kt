@@ -114,7 +114,10 @@ object RootShell {
 
     fun stopDaemon(context: Context): Boolean {
         val bin = daemonPath(context)
-        return execRoot("${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}", timeoutSec = 12L).ok
+        return execRoot(
+            "${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}",
+            timeoutSec = 20L,
+        ).ok
     }
 
     fun cleanupRules(context: Context): Boolean {

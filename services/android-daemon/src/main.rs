@@ -232,6 +232,7 @@ fn status(work_dir: &Path) -> StatusReport {
 }
 
 fn stop_daemon(work_dir: &Path) {
+    cleanup_all();
     let Some(pid) = read_pid(work_dir) else {
         let _ = fs::remove_file(pid_path(work_dir));
         let _ = fs::remove_file(runtime_path(work_dir));
@@ -242,7 +243,7 @@ fn stop_daemon(work_dir: &Path) {
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
-        for _ in 0..30 {
+        for _ in 0..50 {
             let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
             if !alive {
                 break;
@@ -254,8 +255,13 @@ fn stop_daemon(work_dir: &Path) {
                 libc::kill(pid as libc::pid_t, libc::SIGKILL);
             }
         }
+        for _ in 0..5 {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
     }
-    let _ = pid;
+    cleanup_all();
     let _ = fs::remove_file(pid_path(work_dir));
     let _ = fs::remove_file(runtime_path(work_dir));
 }
@@ -401,16 +407,18 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
                 tokio::select! {
                     biased;
                     () = hup_cancel.cancelled() => break,
-                    v = hup.recv() => if v.is_some() {
-                        let marks = root_tun::read_standby_probe_marks();
-                        let ifaces = hup_tether
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|_| root_tun::list_tether_interfaces());
-                        apply_network_rules(&hup_cfg, active_mode, &marks, &Arc::new(Mutex::new(ifaces)));
-                        tracing::info!("rules reloaded on SIGHUP");
-                    } else {
-                        break,
+                    v = hup.recv() => {
+                        if v.is_some() {
+                            let marks = root_tun::read_standby_probe_marks();
+                            let ifaces = hup_tether
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_else(|_| root_tun::list_tether_interfaces());
+                            apply_network_rules(&hup_cfg, active_mode, &marks, &Arc::new(Mutex::new(ifaces)));
+                            tracing::info!("rules reloaded on SIGHUP");
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -421,6 +429,7 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
 
     wait_termination().await;
     cancel.cancel();
+    cleanup_all();
     let _ = tokio::time::timeout(EXIT_TIMEOUT, async {
         let _ = controller_task.await;
         let _ = ipc_task.await;
