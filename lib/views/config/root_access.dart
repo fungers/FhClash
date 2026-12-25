@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/root.dart';
@@ -46,7 +48,7 @@ class _RootAccessViewState extends ConsumerState<RootAccessView> {
   Future<void> _save() async {
     setState(() => _saving = true);
     await ref.read(rootAccessProvider.notifier).save(_draft);
-    ref.read(rootEnvironmentProvider.notifier).refresh();
+    unawaited(ref.read(rootEnvironmentProvider.notifier).refresh());
     if (!mounted) return;
     setState(() => _saving = false);
     dialogs.showBanner('分应用与多开规则已热更新（无需重启）');
