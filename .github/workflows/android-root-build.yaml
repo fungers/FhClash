@@ -2,16 +2,6 @@ name: android-root-build
 
 on:
   workflow_dispatch:
-    inputs:
-      target_platform:
-        description: Android target platform
-        required: false
-        default: android-arm64
-        type: choice
-        options:
-          - android-arm64
-          - android-arm
-          - android-x64
   push:
     branches:
       - main
@@ -151,7 +141,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: '1.100.0'
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+          targets: aarch64-linux-android
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -208,7 +198,7 @@ jobs:
       - name: Build APK
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
-          TARGET_PLATFORM: ${{ github.event.inputs.target_platform || 'android-arm64' }}
+          TARGET_PLATFORM: android-arm64
         shell: bash
         run: |
           flutter build apk --release --target-platform "$TARGET_PLATFORM"
