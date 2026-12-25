@@ -1,38 +1,31 @@
-import 'dart:convert';
-
+import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/root.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 class RootConfigNotifier extends Notifier<RootConfig> {
   @override
   RootConfig build() {
-    _load();
+    Future<void>.microtask(_load);
     return const RootConfig();
   }
 
   Future<void> _load() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(rootConfigPrefsKey);
-    if (raw == null || raw.isEmpty) {
-      return;
-    }
-    try {
-      final map = json.decode(raw) as Map<String, Object?>;
-      state = RootConfig.fromJson(map);
-    } catch (_) {}
+    final saved = await preferences.getRootConfig();
+    state = saved;
   }
 
   Future<void> _save(RootConfig next) async {
     state = next;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(rootConfigPrefsKey, json.encode(next.toJson()));
+    await preferences.setRootConfig(next);
   }
 
   Future<void> setMode(RootProxyMode mode) async {
     await _save(state.copyWith(mode: mode));
+    if (mode.isRoot) {
+      await restartIfRunning();
+    }
   }
 
   Future<void> setBootAutoStart(bool enabled) async {
@@ -46,14 +39,27 @@ class RootConfigNotifier extends Notifier<RootConfig> {
 
   Future<void> setShareHotspot(bool enabled) async {
     await _save(state.copyWith(shareHotspot: enabled));
+    await restartIfRunning();
   }
 
   Future<void> setIpv6(bool enabled) async {
     await _save(state.copyWith(ipv6: enabled));
+    await restartIfRunning();
   }
 
   Future<void> setBypassPrivate(bool enabled) async {
     await _save(state.copyWith(bypassPrivate: enabled));
+    await restartIfRunning();
+  }
+
+  Future<void> restartIfRunning() async {
+    final env = ref.read(rootEnvironmentProvider).value;
+    if (env == null || !env.daemonRunning) {
+      return;
+    }
+    final notifier = ref.read(rootEnvironmentProvider.notifier);
+    await notifier.stopDaemon();
+    await notifier.startDaemon();
   }
 
   Future<bool> syncAccessControl(AccessControlProps props) async {

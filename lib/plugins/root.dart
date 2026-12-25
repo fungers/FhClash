@@ -1,4 +1,5 @@
 import 'package:fl_clash/common/constant.dart';
+import 'package:fl_clash/common/path.dart';
 import 'package:fl_clash/common/system.dart';
 import 'package:fl_clash/models/root_config.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -26,6 +27,7 @@ class RootPlugin {
           'ipv6': config.ipv6,
           'shareHotspot': config.shareHotspot,
           'bypassPrivate': config.bypassPrivate,
+          'appHome': await appPath.homeDirPath,
         }) ??
         false;
   }
@@ -55,6 +57,7 @@ class RootPlugin {
           'ipv6': config.ipv6,
           'shareHotspot': config.shareHotspot,
           'bypassPrivate': config.bypassPrivate,
+          'appHome': await appPath.homeDirPath,
         }) ??
         false;
   }

@@ -245,23 +245,33 @@ final class RootTcpFrameChannel implements FrameChannel {
   }
 }
 
-List<PatchEntry> rootPatchEntries() => const [
-  PatchEntry.replace(['routing-mark'], rootSelfMark),
-  PatchEntry.replace(['tproxy-port'], rootTproxyPort),
-  PatchEntry.replace(['dns', 'listen'], rootDnsListen),
-  PatchEntry.replace(['allow-lan'], true),
+List<PatchEntry> rootPatchEntries(RootProxyMode mode) => [
+  const PatchEntry.replace(['routing-mark'], rootSelfMark),
+  if (mode != RootProxyMode.tun)
+    const PatchEntry.replace(['tproxy-port'], rootTproxyPort),
+  const PatchEntry.replace(['dns', 'enable'], true),
+  const PatchEntry.replace(['dns', 'listen'], rootDnsListen),
+  const PatchEntry.replace(['allow-lan'], true),
+  const PatchEntry.replace(['tun', 'enable'], false),
 ];
 
-ApplyProfile withRootPatch(ApplyProfile profile) {
+ApplyProfile withRootPatch(ApplyProfile profile, RootProxyMode mode) {
   return switch (profile) {
     ComposeProfile(:final recipe) => ComposeProfile(
       recipe.withPatch(
-        [...recipe.patch, ...rootPatchEntries()],
-        hostEffects: recipe.hostEffects,
+        [...recipe.patch, ...rootPatchEntries(mode)],
+        hostEffects: true,
       ),
     ),
     FallbackProfile() => profile,
   };
+}
+
+Recipe withRootRecipePatch(Recipe recipe, RootProxyMode mode) {
+  return recipe.withPatch(
+    [...recipe.patch, ...rootPatchEntries(mode)],
+    hostEffects: true,
+  );
 }
 
 class CoreRootService extends CoreBackend {
@@ -279,6 +289,7 @@ class CoreRootService extends CoreBackend {
   int _revision = 0;
   bool _connected = false;
   bool _closed = false;
+  bool _intentionalDisconnect = false;
 
   CoreRootService._(
     this._plugin,
@@ -288,7 +299,10 @@ class CoreRootService extends CoreBackend {
     this._config,
   ) {
     _eventSub = _channel.events.listen((event) {
-      if (event is ChannelDisconnected && _connected && !_closed) {
+      if (event is ChannelDisconnected &&
+          _connected &&
+          !_closed &&
+          !_intentionalDisconnect) {
         _connected = false;
         _crashes.add('Root 守护连接已断开');
       }
@@ -310,6 +324,10 @@ class CoreRootService extends CoreBackend {
     );
   }
 
+  RootPlugin get plugin => _plugin;
+  RootConfig get config => _config;
+  int configStartedAt(RootRuntimeEndpoint endpoint) => endpoint.startedAt;
+
   void updateConfig(RootConfig config) {
     _config = config;
   }
@@ -329,14 +347,28 @@ class CoreRootService extends CoreBackend {
         outcome: CoreLifecycleOutcome.coalesced,
       );
     }
-    var endpoint = await _plugin.getRuntimeEndpoint();
-    if (endpoint == null || endpoint.port <= 0) {
-      final started = await _plugin.startDaemon(_config);
-      if (!started) {
-        throw StateError('无法启动 Root 守护进程，请确认已授予 Root 权限');
+    final existing = await _plugin.getRuntimeEndpoint();
+    if (existing != null && existing.port > 0) {
+      try {
+        await _channel
+            .connectEndpoint(existing)
+            .timeout(const Duration(seconds: 3));
+        await _client.ready();
+        _connected = true;
+        return CoreLifecycleResult(
+          revision: rev,
+          outcome: CoreLifecycleOutcome.applied,
+        );
+      } catch (_) {
+        await _channel.disconnect();
       }
-      endpoint = await _plugin.getRuntimeEndpoint();
     }
+    await _plugin.stopDaemon();
+    final started = await _plugin.startDaemon(_config);
+    if (!started) {
+      throw StateError('无法启动 Root 守护进程，请确认已授予 Root 权限');
+    }
+    final endpoint = await _plugin.getRuntimeEndpoint();
     if (endpoint == null || endpoint.port <= 0) {
       throw StateError('未能读取 Root 守护进程连接信息');
     }
@@ -351,14 +383,24 @@ class CoreRootService extends CoreBackend {
 
   @override
   Future<CoreLifecycleResult> restart() async {
-    await _channel.disconnect();
-    _connected = false;
+    _intentionalDisconnect = true;
+    try {
+      await _channel.disconnect();
+      _connected = false;
+    } finally {
+      _intentionalDisconnect = false;
+    }
     return start();
   }
 
   Future<bool> stopProxy() async {
-    await _channel.disconnect();
-    _connected = false;
+    _intentionalDisconnect = true;
+    try {
+      await _channel.disconnect();
+      _connected = false;
+    } finally {
+      _intentionalDisconnect = false;
+    }
     return _plugin.stopDaemon();
   }
 

@@ -78,6 +78,7 @@ object RootShell {
         ipv6: Boolean,
         shareHotspot: Boolean,
         bypassPrivate: Boolean,
+        appHome: String = "",
     ): Boolean {
         val bin = daemonPath(context)
         val appUid = Process.myUid()
@@ -93,6 +94,10 @@ object RootShell {
             if (ipv6) add("--ipv6")
             if (shareHotspot) add("--share-hotspot")
             if (!bypassPrivate) add("--no-bypass-private")
+            if (appHome.isNotEmpty()) {
+                add("--app-home")
+                add(shellQuote(appHome))
+            }
         }.joinToString(" ")
         val cmd = buildString {
             append("mkdir -p $WORK_DIR/run $WORK_DIR/logs $WORK_DIR/home && ")
@@ -145,6 +150,7 @@ object RootShell {
         ipv6: Boolean,
         shareHotspot: Boolean,
         bypassPrivate: Boolean,
+        appHome: String = "",
     ): Boolean {
         if (!enabled) {
             return execRoot("rm -f $BOOT_SCRIPT", timeoutSec = 5L).ok
@@ -161,6 +167,10 @@ object RootShell {
             if (ipv6) add("--ipv6")
             if (shareHotspot) add("--share-hotspot")
             if (!bypassPrivate) add("--no-bypass-private")
+            if (appHome.isNotEmpty()) {
+                add("--app-home")
+                add(shellQuote(appHome))
+            }
         }.joinToString(" ")
         val script = """
             #!/system/bin/sh

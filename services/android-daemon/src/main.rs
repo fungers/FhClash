@@ -97,6 +97,7 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<DaemonConfig, 
     let mut tproxy_port = TPROXY_PORT;
     let mut dns_port = DNS_PORT;
     let mut ipc_port = DEFAULT_IPC_PORT;
+    let mut app_home: Option<PathBuf> = None;
 
     let mut it = args;
     while let Some(arg) = it.next() {
@@ -121,6 +122,9 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<DaemonConfig, 
             "--ipc-port" => {
                 ipc_port = it.next().ok_or("missing port")?.parse().map_err(|_| "bad port")?;
             }
+            "--app-home" => {
+                app_home = Some(PathBuf::from(it.next().ok_or("missing app-home")?));
+            }
             _ => {}
         }
     }
@@ -136,6 +140,7 @@ fn parse_serve_args(args: impl Iterator<Item = String>) -> Result<DaemonConfig, 
         tproxy_port,
         dns_port,
         ipc_port,
+        app_home,
     })
 }
 
@@ -315,7 +320,8 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
         },
     );
 
-    let home = home_path(&cfg.work_dir);
+    let home = cfg.app_home.clone().unwrap_or_else(|| home_path(&cfg.work_dir));
+    let _ = fs::create_dir_all(&home);
     let _ = control
         .core_init(CoreInitParams {
             home: home.to_string_lossy().into_owned(),

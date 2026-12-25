@@ -81,6 +81,8 @@ pub struct DaemonConfig {
     pub dns_port: u16,
     #[serde(default = "default_ipc_port")]
     pub ipc_port: u16,
+    #[serde(default)]
+    pub app_home: Option<PathBuf>,
 }
 
 fn default_true() -> bool {

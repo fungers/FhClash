@@ -54,7 +54,8 @@ class RootPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val ipv6 = call.argument<Boolean>("ipv6") ?: false
                 val shareHotspot = call.argument<Boolean>("shareHotspot") ?: false
                 val bypassPrivate = call.argument<Boolean>("bypassPrivate") ?: true
-                val ok = RootShell.startDaemon(context, mode, ipv6, shareHotspot, bypassPrivate)
+                val appHome = call.argument<String>("appHome") ?: ""
+                val ok = RootShell.startDaemon(context, mode, ipv6, shareHotspot, bypassPrivate, appHome)
                 result.success(ok)
             }
 
@@ -89,8 +90,9 @@ class RootPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 val ipv6 = call.argument<Boolean>("ipv6") ?: false
                 val shareHotspot = call.argument<Boolean>("shareHotspot") ?: false
                 val bypassPrivate = call.argument<Boolean>("bypassPrivate") ?: true
+                val appHome = call.argument<String>("appHome") ?: ""
                 result.success(
-                    RootShell.setBootAutoStart(context, enabled, mode, ipv6, shareHotspot, bypassPrivate),
+                    RootShell.setBootAutoStart(context, enabled, mode, ipv6, shareHotspot, bypassPrivate, appHome),
                 )
             }
 

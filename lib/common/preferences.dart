@@ -9,6 +9,7 @@ import 'package:fl_clash/common/string.dart';
 import 'package:fl_clash/common/system_dns.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
+import 'package:fl_clash/models/root_config.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -91,6 +92,25 @@ class Preferences {
     final created = '${generateRandomSecret(16)}:${generateRandomSecret(32)}';
     await preferences?.setString(hostCredentialKey, created);
     return created;
+  }
+
+  Future<void> setRootConfig(RootConfig config) async {
+    final preferences = await _store.value;
+    await preferences?.setString(
+      rootConfigPrefsKey,
+      json.encode(config.toJson()),
+    );
+  }
+
+  Future<RootConfig> getRootConfig() async {
+    try {
+      final preferences = await _store.value;
+      final raw = preferences?.getString(rootConfigPrefsKey);
+      if (raw == null || raw.isEmpty) return const RootConfig();
+      return RootConfig.fromJson(json.decode(raw) as Map<String, Object?>);
+    } catch (_) {
+      return const RootConfig();
+    }
   }
 
   Future<Map<String, Object?>?> getConfigMap() async {

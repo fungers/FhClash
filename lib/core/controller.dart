@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/core/core.dart';
+import 'package:fl_clash/core/desktop/model.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app.dart';
@@ -13,17 +14,85 @@ import 'package:path/path.dart';
 
 /// The lifecycle of the Core and its [api], with the few operations that
 /// compose several calls or turn app models into API arguments.
-extension type CoreController._(CoreBackend _backend) implements CoreBackend {
+class CoreController implements CoreBackend {
+  CoreBackend _backend;
+  final StreamController<String> _crashes =
+      StreamController<String>.broadcast();
+  StreamSubscription<String>? _crashSub;
+
+  CoreController._(this._backend) {
+    _listenCrashes();
+  }
+
+  void _listenCrashes() {
+    unawaited(_crashSub?.cancel());
+    _crashSub = _backend.crashes.listen(_crashes.add);
+  }
+
   static CoreController? _instance;
 
+  static CoreBackend _defaultBackend() =>
+      system.isAndroid ? coreLib! : coreService!;
+
   factory CoreController() {
-    return _instance ??= CoreController._(
-      system.isAndroid ? coreLib! : coreService!,
-    );
+    return _instance ??= CoreController._(_defaultBackend());
   }
 
   @visibleForTesting
-  CoreController.scoped(this._backend);
+  CoreController.scoped(this._backend) {
+    _listenCrashes();
+  }
+
+  @override
+  CoreApi get api => _backend.api;
+
+  @override
+  Stream<String> get crashes => _crashes.stream;
+
+  @override
+  int get lifecycleRevision => _backend.lifecycleRevision;
+
+  @override
+  DesktopCoreSession? get session => _backend.session;
+
+  @override
+  bool get bindsSessions => _backend.bindsSessions;
+
+  @override
+  Object? Function() get helperDemand => _backend.helperDemand;
+
+  @override
+  set helperDemand(Object? Function() value) {
+    _backend.helperDemand = value;
+  }
+
+  @override
+  Future<CoreLifecycleResult> start() => _backend.start();
+
+  @override
+  Future<CoreLifecycleResult> restart() => _backend.restart();
+
+  CoreBackend get backend => _backend;
+  bool get usesRootDaemon => _backend is CoreRootService;
+
+  Future<void> switchBackend(CoreBackend next) async {
+    if (identical(_backend, next)) return;
+    final old = _backend;
+    _backend = next;
+    _listenCrashes();
+    if (old is CoreRootService) {
+      await old.close();
+    } else if (old is CoreLib) {
+      await service?.stop().$2;
+    }
+  }
+
+  @override
+  Future<CoreLifecycleResult> close() async {
+    await _crashSub?.cancel();
+    await _crashes.close();
+    return _backend.close();
+  }
 
   static Future<void> ensureHomeDir() async {
     final homePath = await appPath.homeDirPath;
@@ -79,6 +148,13 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     await ensureHomeDir();
     await initGeo();
     await api.init(home: await appPath.homeDirPath, sdkInt: version);
+  }
+
+  Future<void> adoptSharedState(SharedState state) async {
+    final backend = _backend;
+    if (backend is CoreLib) {
+      await backend.androidService.syncState(state);
+    }
   }
 
   /// An age-encrypted config is rewritten in place into its plaintext, and a
@@ -182,8 +258,8 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     Future<void> Function()? preloadInvoke,
     int? generation,
   }) async {
-    final effectiveProfile = _backend is CoreRootService
-        ? withRootPatch(profile)
+    final effectiveProfile = _backend case final CoreRootService root
+        ? withRootPatch(profile, root.config.mode)
         : profile;
     final apply = api.applyConfig(
       profile: effectiveProfile,
@@ -224,7 +300,12 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
   Future<ProfilePreview> previewProfile(
     Recipe recipe, {
     bool document = false,
-  }) => api.previewProfile(recipe, document: document);
+  }) => api.previewProfile(
+    _backend case final CoreRootService root
+        ? withRootRecipePatch(recipe, root.config.mode)
+        : recipe,
+    document: document,
+  );
 }
 
 final coreController = CoreController();
