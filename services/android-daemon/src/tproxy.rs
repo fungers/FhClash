@@ -1,4 +1,6 @@
-use std::process::Command;
+use std::hash::{Hash, Hasher};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use crate::config::{
     AccessControl, AccessControlMode, DNS_PORT, SELF_MARK, TPROXY_MARK, TPROXY_PORT,
@@ -53,6 +55,10 @@ pub struct NetCommand {
 }
 
 impl NetCommand {
+    pub fn new_ref(program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::new(program, args)
+    }
+
     fn new(program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             program: program.to_string(),
@@ -93,11 +99,36 @@ impl Default for TproxySpec {
 }
 
 pub fn run_command(cmd: &NetCommand) -> bool {
+    let mut args = Vec::with_capacity(cmd.args.len());
+    let mut i = 0;
+    while i < cmd.args.len() {
+        if cmd.args[i] == "-w" {
+            args.push("-w".into());
+            if i + 1 < cmd.args.len() && !cmd.args[i + 1].starts_with('-') {
+                args.push("5".into());
+                i += 1;
+            }
+        } else {
+            args.push(cmd.args[i].clone());
+        }
+        i += 1;
+    }
     Command::new(&cmd.program)
-        .args(&cmd.args)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+static LAST_RULES_HASH: Mutex<Option<u64>> = Mutex::new(None);
+
+pub fn reset_rules_cache() {
+    if let Ok(mut guard) = LAST_RULES_HASH.lock() {
+        *guard = None;
+    }
 }
 
 pub fn run_best_effort(cmds: &[NetCommand]) {
@@ -144,31 +175,52 @@ pub fn probe_tproxy_support() -> bool {
 pub fn build_cleanup_commands() -> Vec<NetCommand> {
     let mut cmds = Vec::new();
     for tool in ["iptables", "ip6tables"] {
+        cmds.push(NetCommand::new(
+            tool,
+            [
+                "-w",
+                "5",
+                "-t",
+                "mangle",
+                "-D",
+                "PREROUTING",
+                "-p",
+                "tcp",
+                "-m",
+                "socket",
+                "--transparent",
+                "-j",
+                CHAIN_DIVERT,
+            ],
+        ));
         for (table, parent, chain) in [
             ("mangle", "OUTPUT", CHAIN_LOCAL),
             ("mangle", "PREROUTING", CHAIN_EXTERNAL),
             ("mangle", "PREROUTING", CHAIN_DIVERT),
+            ("mangle", "OUTPUT", CHAIN_DNS),
             ("nat", "OUTPUT", CHAIN_DNS),
             ("nat", "PREROUTING", CHAIN_DNS),
         ] {
             cmds.push(NetCommand::new(
                 tool,
-                ["-w", "-t", table, "-D", parent, "-j", chain],
+                ["-w", "5", "-t", table, "-D", parent, "-j", chain],
             ));
         }
         for (table, chain) in [
             ("mangle", CHAIN_LOCAL),
             ("mangle", CHAIN_EXTERNAL),
             ("mangle", CHAIN_DIVERT),
+            ("mangle", CHAIN_DNS),
             ("nat", CHAIN_DNS),
         ] {
-            cmds.push(NetCommand::new(tool, ["-w", "-t", table, "-F", chain]));
-            cmds.push(NetCommand::new(tool, ["-w", "-t", table, "-X", chain]));
+            cmds.push(NetCommand::new(tool, ["-w", "5", "-t", table, "-F", chain]));
+            cmds.push(NetCommand::new(tool, ["-w", "5", "-t", table, "-X", chain]));
         }
         cmds.push(NetCommand::new(
             tool,
             [
                 "-w",
+                "5",
                 "-t",
                 "mangle",
                 "-D",
@@ -184,6 +236,7 @@ pub fn build_cleanup_commands() -> Vec<NetCommand> {
         "ip6tables",
         [
             "-w",
+            "5",
             "-D",
             "OUTPUT",
             "-o",
@@ -196,11 +249,15 @@ pub fn build_cleanup_commands() -> Vec<NetCommand> {
     ));
     cmds.push(NetCommand::new(
         "ip6tables",
-        ["-w", "-D", "OUTPUT", "-o", TUN_DEVICE, "-j", "REJECT"],
+        ["-w", "5", "-D", "OUTPUT", "-o", TUN_DEVICE, "-j", "REJECT"],
     ));
     let mark_hex = format!("0x{TPROXY_MARK:x}");
     let table_str = TPROXY_ROUTE_TABLE.to_string();
     for fam in ["-4", "-6"] {
+        cmds.push(NetCommand::new(
+            "ip",
+            [fam, "rule", "del", "pref", "100"],
+        ));
         cmds.push(NetCommand::new(
             "ip",
             [fam, "rule", "del", "fwmark", &mark_hex, "lookup", &table_str],
@@ -393,6 +450,40 @@ fn build_family_rules(
         ["-w", "-t", "mangle", "-A", "OUTPUT", "-j", CHAIN_LOCAL],
     ));
 
+    if is_v6 {
+        cmds.push(NetCommand::new(tool, ["-w", "-t", "mangle", "-N", CHAIN_DNS]));
+        cmds.push(NetCommand::new(
+            tool,
+            ["-w", "-t", "mangle", "-A", CHAIN_DNS, "-m", "mark", "--mark", self_mark, "-j", "RETURN"],
+        ));
+        for uid in SYSTEM_BYPASS_UIDS {
+            let uid_s = uid.to_string();
+            cmds.push(NetCommand::new(
+                tool,
+                ["-w", "-t", "mangle", "-A", CHAIN_DNS, "-m", "owner", "--uid-owner", &uid_s, "-j", "RETURN"],
+            ));
+        }
+        for proto in ["udp", "tcp"] {
+            cmds.push(NetCommand::new(
+                tool,
+                [
+                    "-w", "-t", "mangle", "-A", CHAIN_DNS, "-p", proto, "--dport", "53",
+                    "-j", "TPROXY", "--on-ip", local_ip, "--on-port", dns_port, "--tproxy-mark", &tproxy_mark_mask,
+                ],
+            ));
+        }
+        cmds.push(NetCommand::new(
+            tool,
+            ["-w", "-t", "mangle", "-A", "OUTPUT", "-j", CHAIN_DNS],
+        ));
+        if spec.share_hotspot {
+            cmds.push(NetCommand::new(
+                tool,
+                ["-w", "-t", "mangle", "-A", "PREROUTING", "-j", CHAIN_DNS],
+            ));
+        }
+        return;
+    }
     cmds.push(NetCommand::new(tool, ["-w", "-t", "nat", "-N", CHAIN_DNS]));
     cmds.push(NetCommand::new(
         tool,
@@ -475,10 +566,26 @@ fn push_access_control_rules(
 }
 
 pub fn apply_tproxy(spec: &TproxySpec) {
-    run_best_effort(&build_setup_commands(spec));
+    let cmds = build_setup_commands(spec);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for cmd in &cmds {
+        cmd.program.hash(&mut hasher);
+        cmd.args.hash(&mut hasher);
+    }
+    let hash = hasher.finish();
+    if let Ok(guard) = LAST_RULES_HASH.lock() {
+        if *guard == Some(hash) {
+            return;
+        }
+    }
+    run_best_effort(&cmds);
+    if let Ok(mut guard) = LAST_RULES_HASH.lock() {
+        *guard = Some(hash);
+    }
 }
 
 pub fn cleanup_tproxy() {
+    reset_rules_cache();
     run_best_effort(&build_cleanup_commands());
 }
 

@@ -12,6 +12,7 @@ import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/mitm.dart';
 import 'package:fl_clash/providers/root.dart';
 import 'package:fl_clash/views/config/override.dart';
+import 'package:fl_clash/views/config/root_access.dart';
 import 'package:fl_clash/views/config/tun.dart';
 import 'package:fl_clash/widgets/widgets.dart';
 import 'package:flutter/widgets.dart';
@@ -709,12 +710,15 @@ class RootKernelSection extends ConsumerWidget {
                 unawaited(configNotifier.setBypassPrivate(enabled)),
           ),
           ListItem(
-            title: const Text('同步分应用黑白名单'),
-            subtitle: const Text('将当前分应用规则及多开分身 UID 同步给 Root 守护'),
-            onTap: () {
-              final ac = ref.read(vpnSettingProvider).accessControlProps;
-              unawaited(configNotifier.syncAccessControl(ac));
-            },
+            title: const Text('分应用与多开分身代理'),
+            subtitle: Text(
+              ref.watch(rootAccessProvider).mode == RootAccessMode.all
+                  ? '当前全部应用走代理 · 点击单独选择某个应用或分身'
+                  : '已精确勾选 ${ref.watch(rootAccessProvider).uids.length} 个应用/分身实例',
+            ),
+            onTap: () => unawaited(
+              BaseNavigator.push(context, const RootAccessView()),
+            ),
           ),
           ListItem(
             title: const Text('一键重置网络规则'),

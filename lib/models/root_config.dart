@@ -4,6 +4,7 @@ const int rootSelfMark = 0x1000000;
 const int rootTproxyPort = 7894;
 const String rootDnsListen = '0.0.0.0:1053';
 const String rootConfigPrefsKey = 'fhclash_root_config';
+const String rootAccessPrefsKey = 'fhclash_root_access';
 
 enum RootProxyMode {
   auto,
@@ -100,6 +101,79 @@ class RootConfig {
   @override
   int get hashCode =>
       Object.hash(mode, bootAutoStart, shareHotspot, ipv6, bypassPrivate);
+}
+
+enum RootAccessMode {
+  all('all', '全部应用走代理'),
+  whitelist('whitelist', '仅选中的应用走代理（白名单）'),
+  blacklist('blacklist', '选中的应用直连，其余走代理（黑名单）');
+
+  final String daemonArg;
+  final String label;
+
+  const RootAccessMode(this.daemonArg, this.label);
+
+  static RootAccessMode fromString(String? raw) => switch (raw) {
+    'whitelist' => RootAccessMode.whitelist,
+    'blacklist' => RootAccessMode.blacklist,
+    _ => RootAccessMode.all,
+  };
+}
+
+@immutable
+class RootAppInstance {
+  final String packageName;
+  final int uid;
+  final int userId;
+  final String label;
+  final bool isSystem;
+
+  const RootAppInstance({
+    required this.packageName,
+    required this.uid,
+    required this.userId,
+    required this.label,
+    required this.isSystem,
+  });
+
+  factory RootAppInstance.fromMap(Map<Object?, Object?> map) {
+    return RootAppInstance(
+      packageName: map['packageName'] as String? ?? '',
+      uid: map['uid'] as int? ?? 0,
+      userId: map['userId'] as int? ?? 0,
+      label: map['label'] as String? ?? '',
+      isSystem: map['isSystem'] as bool? ?? false,
+    );
+  }
+}
+
+@immutable
+class RootAccessConfig {
+  final RootAccessMode mode;
+  final List<int> uids;
+
+  const RootAccessConfig({this.mode = RootAccessMode.all, this.uids = const []});
+
+  RootAccessConfig copyWith({RootAccessMode? mode, List<int>? uids}) {
+    return RootAccessConfig(mode: mode ?? this.mode, uids: uids ?? this.uids);
+  }
+
+  Map<String, Object?> toJson() => {
+    'mode': mode.daemonArg,
+    'uids': uids,
+  };
+
+  factory RootAccessConfig.fromJson(Map<String, Object?> json) {
+    final rawUids = json['uids'];
+    return RootAccessConfig(
+      mode: RootAccessMode.fromString(json['mode'] as String?),
+      uids: [
+        if (rawUids is List)
+          for (final item in rawUids)
+            if (item is int) item,
+      ],
+    );
+  }
 }
 
 @immutable

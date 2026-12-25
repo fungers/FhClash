@@ -258,9 +258,10 @@ class CoreController implements CoreBackend {
     Future<void> Function()? preloadInvoke,
     int? generation,
   }) async {
-    final effectiveProfile = _backend case final CoreRootService root
-        ? withRootPatch(profile, root.config.mode)
-        : profile;
+    final effectiveProfile = switch (_backend) {
+      final CoreRootService root => withRootPatch(profile, root.config.mode),
+      _ => profile,
+    };
     final apply = api.applyConfig(
       profile: effectiveProfile,
       selection: selection,
@@ -301,9 +302,11 @@ class CoreController implements CoreBackend {
     Recipe recipe, {
     bool document = false,
   }) => api.previewProfile(
-    _backend case final CoreRootService root
-        ? withRootRecipePatch(recipe, root.config.mode)
-        : recipe,
+    switch (_backend) {
+      final CoreRootService root =>
+        withRootRecipePatch(recipe, root.config.mode),
+      _ => recipe,
+    },
     document: document,
   );
 }

@@ -71,11 +71,16 @@ void main() {
   });
 
   test('rootPatchEntries injects anti-loop mark and transparent ports', () {
-    final entries = rootPatchEntries();
+    final entries = rootPatchEntries(RootProxyMode.tproxy);
     final paths = entries.map((e) => e.path.join('.')).toList();
     expect(paths, contains('routing-mark'));
     expect(paths, contains('tproxy-port'));
     expect(paths, contains('dns.listen'));
     expect(paths, contains('allow-lan'));
+
+    final tunPaths = rootPatchEntries(
+      RootProxyMode.tun,
+    ).map((e) => e.path.join('.'));
+    expect(tunPaths, isNot(contains('tproxy-port')));
   });
 }

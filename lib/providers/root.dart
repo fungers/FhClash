@@ -1,5 +1,4 @@
 import 'package:fl_clash/common/common.dart';
-import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/root.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -14,6 +13,8 @@ class RootConfigNotifier extends Notifier<RootConfig> {
   Future<void> _load() async {
     final saved = await preferences.getRootConfig();
     state = saved;
+    final access = await preferences.getRootAccess();
+    await rootPlugin?.applyAccessUids(access);
   }
 
   Future<void> _save(RootConfig next) async {
@@ -60,22 +61,6 @@ class RootConfigNotifier extends Notifier<RootConfig> {
     final notifier = ref.read(rootEnvironmentProvider.notifier);
     await notifier.stopDaemon();
     await notifier.startDaemon();
-  }
-
-  Future<bool> syncAccessControl(AccessControlProps props) async {
-    final plugin = rootPlugin;
-    if (plugin == null) {
-      return false;
-    }
-    if (!props.enable) {
-      return plugin.syncAccessControl(mode: 'all', packages: const []);
-    }
-    final isWhitelist = props.mode == AccessControlMode.acceptSelected;
-    final packages = isWhitelist ? props.acceptList : props.rejectList;
-    return plugin.syncAccessControl(
-      mode: isWhitelist ? 'whitelist' : 'blacklist',
-      packages: packages,
-    );
   }
 }
 
@@ -139,6 +124,36 @@ class RootEnvironmentNotifier extends Notifier<AsyncValue<RootEnvironment>> {
     return ok;
   }
 }
+
+class RootAccessNotifier extends Notifier<RootAccessConfig> {
+  @override
+  RootAccessConfig build() {
+    Future<void>.microtask(_load);
+    return const RootAccessConfig();
+  }
+
+  Future<void> _load() async {
+    state = await preferences.getRootAccess();
+  }
+
+  Future<void> save(RootAccessConfig next) async {
+    state = next;
+    await preferences.setRootAccess(next);
+    await rootPlugin?.applyAccessUids(next);
+  }
+}
+
+final rootAccessProvider = NotifierProvider<RootAccessNotifier, RootAccessConfig>(
+  RootAccessNotifier.new,
+);
+
+final rootAppInstancesProvider = FutureProvider<List<RootAppInstance>>((
+  ref,
+) async {
+  final plugin = rootPlugin;
+  if (plugin == null) return const <RootAppInstance>[];
+  return plugin.listAppInstances();
+});
 
 final rootEnvironmentProvider =
     NotifierProvider<RootEnvironmentNotifier, AsyncValue<RootEnvironment>>(

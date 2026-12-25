@@ -1,13 +1,15 @@
+use std::hash::{Hash, Hasher};
 use std::process::Command;
+use std::sync::Mutex;
 
 use crate::config::{AccessControl, AccessControlMode, SELF_MARK, TUN_DEVICE, TUN_IPV4_CIDR, TUN_IPV6_CIDR, TUN_MTU, TUN_ROUTE_TABLE};
-use crate::tproxy::{NetCommand, run_best_effort};
+use crate::tproxy::{NetCommand, run_best_effort, run_command};
 
 pub fn probe_tun_support() -> bool {
     std::path::Path::new("/dev/net/tun").exists()
 }
 
-pub fn build_tun_cleanup_commands() -> Vec<NetCommand> {
+pub fn build_tun_rule_cleanup_commands() -> Vec<NetCommand> {
     let mut cmds = Vec::new();
     let table = TUN_ROUTE_TABLE.to_string();
     for fam in ["-4", "-6"] {
@@ -22,6 +24,11 @@ pub fn build_tun_cleanup_commands() -> Vec<NetCommand> {
             args: vec![fam.into(), "route".into(), "flush".into(), "table".into(), table.clone()],
         });
     }
+    cmds
+}
+
+pub fn build_tun_cleanup_commands() -> Vec<NetCommand> {
+    let mut cmds = build_tun_rule_cleanup_commands();
     cmds.push(NetCommand {
         program: "ip".into(),
         args: vec!["link".into(), "set".into(), TUN_DEVICE.into(), "down".into()],
@@ -33,32 +40,34 @@ pub fn build_tun_cleanup_commands() -> Vec<NetCommand> {
     cmds
 }
 
-pub fn build_tun_route_commands(
+pub fn setup_tun_interface(ipv6: bool) {
+    let _ = run_command(NetCommand::new_ref(
+        "ip",
+        ["addr", "replace", TUN_IPV4_CIDR, "dev", TUN_DEVICE],
+    ));
+    if ipv6 {
+        let _ = run_command(NetCommand::new_ref(
+            "ip",
+            ["addr", "replace", TUN_IPV6_CIDR, "dev", TUN_DEVICE],
+        ));
+    }
+    let mtu = TUN_MTU.to_string();
+    let _ = run_command(NetCommand::new_ref(
+        "ip",
+        ["link", "set", TUN_DEVICE, "mtu", &mtu, "up"],
+    ));
+}
+
+pub fn build_tun_refresh_commands(
     ipv6: bool,
     share_hotspot: bool,
     access_control: &AccessControl,
     standby_marks: &[String],
     tether_ifaces: &[String],
 ) -> Vec<NetCommand> {
-    let mut cmds = build_tun_cleanup_commands();
+    let mut cmds = build_tun_rule_cleanup_commands();
     let table = TUN_ROUTE_TABLE.to_string();
     let self_mark = format!("0x{SELF_MARK:x}/0x{SELF_MARK:x}");
-    let mtu = TUN_MTU.to_string();
-
-    cmds.push(NetCommand {
-        program: "ip".into(),
-        args: vec!["addr".into(), "add".into(), TUN_IPV4_CIDR.into(), "dev".into(), TUN_DEVICE.into()],
-    });
-    if ipv6 {
-        cmds.push(NetCommand {
-            program: "ip".into(),
-            args: vec!["addr".into(), "add".into(), TUN_IPV6_CIDR.into(), "dev".into(), TUN_DEVICE.into()],
-        });
-    }
-    cmds.push(NetCommand {
-        program: "ip".into(),
-        args: vec!["link".into(), "set".into(), TUN_DEVICE.into(), "mtu".into(), mtu, "up".into()],
-    });
 
     for (fam, default_cidr, has_family) in [
         ("-4", "0.0.0.0/0", true),
@@ -107,6 +116,14 @@ pub fn build_tun_route_commands(
             args: vec![fam.into(), "rule".into(), "add".into(), "pref".into(), "9010".into(), "nop".into()],
         });
     }
+    cmds.push(NetCommand {
+        program: "ip6tables".into(),
+        args: vec!["-w".into(), "-D".into(), "OUTPUT".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into()],
+    });
+    cmds.push(NetCommand {
+        program: "ip6tables".into(),
+        args: vec!["-w".into(), "-D".into(), "OUTPUT".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into(), "--reject-with".into(), "icmp6-port-unreachable".into()],
+    });
     if !ipv6 {
         cmds.push(NetCommand {
             program: "ip6tables".into(),
@@ -144,6 +161,38 @@ fn push_uid_rules(cmds: &mut Vec<NetCommand>, fam: &str, table: &str, ac: &Acces
                 args: vec![fam.into(), "rule".into(), "add".into(), "pref".into(), "9001".into(), "lookup".into(), table.into()],
             });
         }
+    }
+}
+
+pub fn apply_root_tun_rules(
+    ipv6: bool,
+    share_hotspot: bool,
+    access_control: &AccessControl,
+    standby_marks: &[String],
+    tether_ifaces: &[String],
+) {
+    let cmds = build_tun_refresh_commands(
+        ipv6,
+        share_hotspot,
+        access_control,
+        standby_marks,
+        tether_ifaces,
+    );
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for cmd in &cmds {
+        cmd.program.hash(&mut hasher);
+        cmd.args.hash(&mut hasher);
+    }
+    let hash = hasher.finish();
+    static LAST_TUN_HASH: Mutex<Option<u64>> = Mutex::new(None);
+    if let Ok(guard) = LAST_TUN_HASH.lock() {
+        if *guard == Some(hash) {
+            return;
+        }
+    }
+    run_best_effort(&cmds);
+    if let Ok(mut guard) = LAST_TUN_HASH.lock() {
+        *guard = Some(hash);
     }
 }
 
@@ -308,7 +357,7 @@ mod tests {
 
     #[test]
     fn tun_routes_include_self_bypass_and_fake_ip() {
-        let cmds = build_tun_route_commands(
+        let cmds = build_tun_refresh_commands(
             false,
             false,
             &AccessControl::default(),
@@ -319,6 +368,7 @@ mod tests {
         assert!(cmds.iter().any(|c| c.args.contains(&"8930".to_string())));
         assert!(cmds.iter().any(|c| c.args.contains(&"8990".to_string())));
         assert!(cmds.iter().any(|c| c.args.contains(&"198.18.0.0/16".to_string())));
-        assert!(cmds.iter().any(|c| c.program == "ip6tables" && c.args.contains(&"REJECT".to_string())));
+        assert!(cmds.iter().all(|c| !(c.program == "ip6tables" && c.args.contains(&"-I".to_string()))));
+        assert!(!cmds.iter().any(|c| c.args.contains(&"del".to_string()) && c.args.contains(&"link".to_string())));
     }
 }

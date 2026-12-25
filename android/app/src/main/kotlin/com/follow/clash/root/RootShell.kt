@@ -199,6 +199,84 @@ object RootShell {
         return execRoot("kill -0 $pid 2>/dev/null", timeoutSec = 3L).ok
     }
 
+    fun writeUidsAccessControl(mode: String, uids: List<Int>): Boolean {
+        if (!writeAccessControl(mode, uids)) return false
+        reloadDaemonRules()
+        return true
+    }
+
+    fun reloadDaemonRules(): Boolean {
+        val res = execRoot(
+            "pid=$(cat $WORK_DIR/run/daemon.pid 2>/dev/null) && [ -n \"\$pid\" ] && kill -HUP \$pid",
+            timeoutSec = 5L,
+        )
+        return res.ok
+    }
+
+    data class AppInstance(
+        val packageName: String,
+        val uid: Int,
+        val userId: Int,
+        val label: String,
+        val isSystem: Boolean,
+    )
+
+    fun listAppInstances(context: Context): List<JSONObject> {
+        val usersRes = execRoot("pm list users 2>/dev/null", timeoutSec = 6L)
+        val userIds = RootUidResolver.parseUserIds(usersRes.stdout).ifEmpty { listOf(0) }
+        val labelMap = HashMap<Pair<Int, String>, Pair<String, Boolean>>()
+        val pm = context.packageManager
+        val flags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            android.content.pm.PackageManager.ApplicationInfoFlags.of(
+                android.content.pm.PackageManager.GET_META_DATA.toLong(),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            null
+        }
+        val installed = if (flags != null) {
+            pm.getInstalledApplications(flags)
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getInstalledApplications(0)
+        }
+        for (info in installed) {
+            val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault(info.packageName)
+            val isSystem = (info.flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
+            labelMap[0 to info.packageName] = label to isSystem
+        }
+        val rows = ArrayList<JSONObject>()
+        val seen = HashSet<Int>()
+        for (userId in userIds) {
+            val res = execRoot(
+                "pm list packages -U --user $userId 2>/dev/null",
+                timeoutSec = 8L,
+            )
+            if (!res.ok) continue
+            for (line in res.stdout.lineSequence()) {
+                val parsed = RootUidResolver.parsePackageUidLine(line) ?: continue
+                val pkg = parsed.first
+                val uid = parsed.second
+                if (!seen.add(uid)) continue
+                val appId = uid % 100000
+                if (appId < 10000) continue
+                val meta = labelMap[0 to pkg]
+                val baseLabel = meta?.first ?: pkg
+                val label = if (userId != 0) "$baseLabel（分身 U$userId）" else baseLabel
+                rows.add(
+                    JSONObject().apply {
+                        put("packageName", pkg)
+                        put("uid", uid)
+                        put("userId", userId)
+                        put("label", label)
+                        put("isSystem", meta?.second ?: false)
+                    },
+                )
+            }
+        }
+        return rows.sortedWith(compareBy({ it.getInt("userId") }, { it.getString("label") }))
+    }
+
     private fun findSuBinary(): String? {
         val candidates = listOf(
             "/system/bin/su",

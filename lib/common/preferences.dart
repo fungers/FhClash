@@ -9,7 +9,6 @@ import 'package:fl_clash/common/string.dart';
 import 'package:fl_clash/common/system_dns.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
-import 'package:fl_clash/models/root_config.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -100,6 +99,25 @@ class Preferences {
       rootConfigPrefsKey,
       json.encode(config.toJson()),
     );
+  }
+
+  Future<void> setRootAccess(RootAccessConfig config) async {
+    final preferences = await _store.value;
+    await preferences?.setString(
+      rootAccessPrefsKey,
+      json.encode(config.toJson()),
+    );
+  }
+
+  Future<RootAccessConfig> getRootAccess() async {
+    try {
+      final preferences = await _store.value;
+      final raw = preferences?.getString(rootAccessPrefsKey);
+      if (raw == null || raw.isEmpty) return const RootAccessConfig();
+      return RootAccessConfig.fromJson(json.decode(raw) as Map<String, Object?>);
+    } catch (_) {
+      return const RootAccessConfig();
+    }
   }
 
   Future<RootConfig> getRootConfig() async {

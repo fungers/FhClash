@@ -72,6 +72,27 @@ class RootPlugin {
         }) ??
         false;
   }
+  Future<List<RootAppInstance>> listAppInstances() async {
+    final raw = await _channel.invokeListMethod<Object?>('listAppInstances');
+    if (raw == null) return const [];
+    return [
+      for (final item in raw)
+        if (item is Map<Object?, Object?>) RootAppInstance.fromMap(item),
+    ];
+  }
+
+  Future<bool> applyAccessUids(RootAccessConfig access) async {
+    return await _channel.invokeMethod<bool>('syncAccessControl', {
+          'mode': access.mode.daemonArg,
+          'packages': const <String>[],
+          'uids': access.uids,
+        }) ??
+        false;
+  }
+
+  Future<bool> reloadRules() async {
+    return await _channel.invokeMethod<bool>('reloadDaemonRules') ?? false;
+  }
 }
 
 final rootPlugin = system.isAndroid ? RootPlugin() : null;

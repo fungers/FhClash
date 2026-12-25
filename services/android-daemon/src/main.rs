@@ -355,9 +355,11 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
         let _ = write_atomic_with_owner(&runtime_path(&cfg.work_dir), &json, 0o640, owner);
     }
 
-    let _ = maybe_replay_and_start(&control, &cfg, active_mode).await;
-
     let active_tether = Arc::new(Mutex::new(root_tun::list_tether_interfaces()));
+    let _ = maybe_replay_and_start(&control, &cfg, active_mode).await;
+    if active_mode == ProxyMode::Tun {
+        root_tun::setup_tun_interface(cfg.ipv6);
+    }
     apply_network_rules(&cfg, active_mode, &root_tun::read_standby_probe_marks(), &active_tether);
 
     let cancel = CancellationToken::new();
@@ -385,12 +387,45 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
         },
     ));
 
+    let hup_cfg = cfg.clone();
+    let hup_tether = Arc::clone(&active_tether);
+    let hup_cancel = cancel.child_token();
+    let hup_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    () = hup_cancel.cancelled() => break,
+                    v = hup.recv() => if v.is_some() {
+                        let marks = root_tun::read_standby_probe_marks();
+                        let ifaces = hup_tether
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|_| root_tun::list_tether_interfaces());
+                        apply_network_rules(&hup_cfg, active_mode, &marks, &Arc::new(Mutex::new(ifaces)));
+                        tracing::info!("rules reloaded on SIGHUP");
+                    } else {
+                        break,
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        hup_cancel.cancelled().await;
+    });
+
     wait_termination().await;
     cancel.cancel();
     let _ = tokio::time::timeout(EXIT_TIMEOUT, async {
         let _ = controller_task.await;
         let _ = ipc_task.await;
         let _ = netwatch_task.await;
+        let _ = hup_task.await;
         control.shutdown().await;
     })
     .await;
@@ -465,14 +500,13 @@ fn apply_network_rules(
             });
         }
         ProxyMode::Tun => {
-            let cmds = root_tun::build_tun_route_commands(
+            root_tun::apply_root_tun_rules(
                 cfg.ipv6,
                 cfg.share_hotspot,
                 &ac,
                 standby_marks,
                 &ifaces,
             );
-            tproxy::run_best_effort(&cmds);
         }
     }
 }

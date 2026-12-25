@@ -99,9 +99,34 @@ class RootPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "syncAccessControl" -> executor.execute {
                 val mode = call.argument<String>("mode") ?: "all"
                 val packages = call.argument<List<String>>("packages").orEmpty().toSet()
+                val explicitUids = call.argument<List<Int>>("uids")
+                if (explicitUids != null) {
+                    val ok = RootShell.writeUidsAccessControl(mode, explicitUids)
+                    result.success(ok)
+                    return@execute
+                }
                 val uids = RootUidResolver.resolveUidsForPackages(packages)
                 val ok = RootShell.writeAccessControl(mode, uids)
+                if (ok) RootShell.reloadDaemonRules()
                 result.success(ok)
+            }
+
+            "listAppInstances" -> executor.execute {
+                val list = RootShell.listAppInstances(context)
+                val payload = list.map { obj ->
+                    mapOf(
+                        "packageName" to obj.getString("packageName"),
+                        "uid" to obj.getInt("uid"),
+                        "userId" to obj.getInt("userId"),
+                        "label" to obj.getString("label"),
+                        "isSystem" to obj.getBoolean("isSystem"),
+                    )
+                }
+                result.success(payload)
+            }
+
+            "reloadDaemonRules" -> executor.execute {
+                result.success(RootShell.reloadDaemonRules())
             }
 
             else -> result.notImplemented()
