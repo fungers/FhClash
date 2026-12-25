@@ -77,6 +77,9 @@ jobs:
       - name: Analyze
         run: flutter analyze --no-fatal-infos
 
+      - name: Skip the Core build hook
+        run: yq -i '.hooks.user_defines.setup.build_assets = false' pubspec.yaml
+
       - name: Run Root tests and lint gates
         run: |
           flutter test \
