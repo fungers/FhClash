@@ -257,7 +257,7 @@ List<PatchEntry> rootPatchEntries(
   const PatchEntry.replace(['dns', 'enable'], true),
   const PatchEntry.replace(['dns', 'listen'], rootDnsListen),
   const PatchEntry.replace(['dns', 'enhanced-mode'], 'redir-host'),
-  const PatchEntry.replace(['dns', 'ipv6'], ipv6),
+  PatchEntry.replace(['dns', 'ipv6'], ipv6),
   const PatchEntry.merge(['sniffer'], {
     'enable': true,
     'override-destination': true,
