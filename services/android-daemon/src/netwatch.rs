@@ -47,6 +47,9 @@ async fn netlink_loop(
     };
 
     let mut buf = [0u8; 8192];
+    let mut last_uplink: Option<(String, String)> = None;
+    let mut last_sync: Option<std::time::Instant> = None;
+    let mut last_conn_reset: Option<std::time::Instant> = None;
     loop {
         let readable = tokio::select! {
             biased;
@@ -61,7 +64,10 @@ async fn netlink_loop(
 
         let sleep = tokio::time::sleep(DEBOUNCE_WINDOW);
         tokio::pin!(sleep);
-        loop {
+        let mut last_uplink: Option<(String, String)> = None;
+    let mut last_sync: Option<std::time::Instant> = None;
+    let mut last_conn_reset: Option<std::time::Instant> = None;
+    loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
@@ -83,13 +89,59 @@ async fn netlink_loop(
             platform.set_system_dns(dns);
             control.engine().update_system_dns(joined);
         }
-        let marks = read_standby_probe_marks();
-        let ifaces = list_tether_interfaces();
-        on_network_change(marks, ifaces);
-        control.engine().reset_network();
-        flush_android_dns();
-        tracing::info!("network change handled via netlink");
+        let current_uplink = current_uplink_signature(&platform);
+        let uplink_changed = last_uplink.as_ref() != Some(&current_uplink);
+        let overdue = last_sync.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
+        if uplink_changed || overdue {
+            last_uplink = Some(current_uplink);
+            last_sync = Some(std::time::Instant::now());
+            let marks = read_standby_probe_marks();
+            let ifaces = list_tether_interfaces();
+            on_network_change(marks, ifaces);
+            let should_reset_conn = uplink_changed
+                || last_conn_reset.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+            if should_reset_conn {
+                last_conn_reset = Some(std::time::Instant::now());
+                control.engine().reset_network();
+            }
+            flush_android_dns();
+            tracing::info!("network change handled via netlink");
+        } else {
+            tracing::debug!("netlink event ignored (uplink unchanged, rules self-change)");
+        }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn current_uplink_signature(platform: &RootPlatform) -> (String, String) {
+    use concord_platform::Platform;
+    let name = platform
+        .default_interface()
+        .map(|i| i.name.to_string())
+        .unwrap_or_default();
+    let token = read_uplink_ip_token(&name);
+    (name, token)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_uplink_ip_token(iface: &str) -> String {
+    if iface.is_empty() {
+        return String::new();
+    }
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", iface])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let Some(pos) = parts.iter().position(|p| *p == "inet") {
+                if let Some(cidr) = parts.get(pos + 1) {
+                    return (*cidr).to_string();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -137,6 +189,9 @@ fn open_netlink_socket() -> std::io::Result<std::os::fd::OwnedFd> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn drain_netlink(fd: libc::c_int, buf: &mut [u8]) {
+    let mut last_uplink: Option<(String, String)> = None;
+    let mut last_sync: Option<std::time::Instant> = None;
+    let mut last_conn_reset: Option<std::time::Instant> = None;
     loop {
         let read = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
         if read <= 0 {

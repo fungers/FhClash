@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 object RootShell {
     const val WORK_DIR = "/data/adb/fhclash"
     const val BOOT_SCRIPT = "/data/adb/service.d/99-fhclash-root.sh"
+    const val WATCHDOG_SCRIPT = "/data/adb/service.d/98-fhclash-watchdog.sh"
     private const val DAEMON_LIB = "libfhclash_daemon.so"
     private const val DEFAULT_TIMEOUT_SEC = 10L
 
@@ -82,31 +83,19 @@ object RootShell {
     ): Boolean {
         val bin = daemonPath(context)
         val appUid = Process.myUid()
-        val args = buildList {
-            add(shellQuote(bin))
-            add("serve")
-            add("--work-dir")
-            add(shellQuote(WORK_DIR))
-            add("--app-uid")
-            add(appUid.toString())
-            add("--mode")
-            add(shellQuote(mode))
-            if (ipv6) add("--ipv6")
-            if (shareHotspot) add("--share-hotspot")
-            if (!bypassPrivate) add("--no-bypass-private")
-            if (appHome.isNotEmpty()) {
-                add("--app-home")
-                add(shellQuote(appHome))
-            }
-        }.joinToString(" ")
+        val plainArgs = launchArgsPlain(mode, ipv6, shareHotspot, bypassPrivate, appUid, appHome)
         val cmd = buildString {
-            append("mkdir -p $WORK_DIR/run $WORK_DIR/logs $WORK_DIR/home && ")
-            append("rm -f $WORK_DIR/run/intentional_stop && ")
-            append("${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)} && ")
-            append("chmod 755 ${shellQuote(bin)} && ")
-            append("nohup $args </dev/null >>$WORK_DIR/logs/daemon.log 2>&1 &")
+            append("mkdir -p $WORK_DIR/run $WORK_DIR/logs $WORK_DIR/home; ")
+            append("${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}; ")
+            append("printf '%s' ${shellQuote(bin)} > $WORK_DIR/run/daemon_bin; ")
+            append("printf '%s' ${shellQuote(plainArgs)} > $WORK_DIR/run/launch_args; ")
+            append("touch $WORK_DIR/run/root_enabled; ")
+            append("rm -f $WORK_DIR/run/intentional_stop; ")
+            append("chmod 755 ${shellQuote(bin)}; ")
+            append("nohup ${shellQuote(bin)} serve $plainArgs < /dev/null >>$WORK_DIR/logs/daemon.log 2>&1 &")
         }
-        if (!execRoot(cmd, timeoutSec = 10L).ok) return false
+        execRoot(cmd, timeoutSec = 10L)
+        ensureWatchdogRunning()
         repeat(25) {
             Thread.sleep(150)
             if (getRuntimeEndpoint() != null) return true
@@ -114,11 +103,114 @@ object RootShell {
         return status(context).optBoolean("running", false)
     }
 
+    private fun launchArgsPlain(
+        mode: String,
+        ipv6: Boolean,
+        shareHotspot: Boolean,
+        bypassPrivate: Boolean,
+        appUid: Int,
+        appHome: String,
+    ): String = buildList {
+        add("--work-dir")
+        add(WORK_DIR)
+        add("--app-uid")
+        add(appUid.toString())
+        add("--mode")
+        add(mode)
+        if (ipv6) add("--ipv6")
+        if (shareHotspot) add("--share-hotspot")
+        if (!bypassPrivate) add("--no-bypass-private")
+        if (appHome.isNotEmpty() && !appHome.contains(' ')) {
+            add("--app-home")
+            add(appHome)
+        }
+    }.joinToString(" ")
+
+    private fun watchdogScript(): String {
+        val d = "${'$'}"
+        return """
+#!/system/bin/sh
+MODDIR=$WORK_DIR
+mkdir -p "${d}MODDIR/run"
+WPID="${d}MODDIR/run/watchdog.pid"
+if [ -f "${d}WPID" ]; then
+  old=${d}(cat "${d}WPID" 2>/dev/null)
+  if [ -n "${d}old" ] && [ -d "/proc/${d}old" ]; then
+    if [ "${d}old" != "${d}${d}" ]; then
+      cmd_old=${d}(tr '\0' ' ' < "/proc/${d}old/cmdline" 2>/dev/null)
+      case "${d}cmd_old" in
+        *98-fhclash-watchdog.sh*) exit 0 ;;
+      esac
+    fi
+  fi
+fi
+(
+  echo "${d}${d}" > "${d}WPID"
+  daemon_alive() {
+    for f in /proc/[0-9]*/cmdline; do
+      c=${d}(tr '\0' ' ' < "${d}f" 2>/dev/null) || continue
+      case "${d}c" in
+        *fhclash_daemon.so*serve*) return 0 ;;
+      esac
+    done
+    return 1
+  }
+  while true; do
+    sleep 15
+    BIN=${d}(cat "${d}MODDIR/run/daemon_bin" 2>/dev/null)
+    if [ -z "${d}BIN" ] || [ ! -f "${d}BIN" ]; then
+      rm -f "${d}WPID"
+      exit 0
+    fi
+    if [ -f "${d}MODDIR/run/intentional_stop" ] || [ ! -f "${d}MODDIR/run/root_enabled" ]; then
+      "${d}BIN" cleanup > /dev/null 2>&1
+      rm -f "${d}WPID"
+      exit 0
+    fi
+    if daemon_alive; then
+      continue
+    fi
+    fails=0
+    while [ "${d}fails" -lt 3 ]; do
+      if [ -f "${d}MODDIR/run/intentional_stop" ] || [ ! -f "${d}MODDIR/run/root_enabled" ]; then
+        break
+      fi
+      args=${d}(cat "${d}MODDIR/run/launch_args" 2>/dev/null)
+      if [ -z "${d}args" ]; then
+        break
+      fi
+      nohup "${d}BIN" serve ${d}args < /dev/null >>"${d}MODDIR/logs/daemon.log" 2>&1 &
+      sleep 10
+      fails=${d}((fails + 1))
+      if daemon_alive; then
+        fails=0
+        break
+      fi
+    done
+    if [ "${d}fails" -ge 3 ]; then
+      "${d}BIN" cleanup > /dev/null 2>&1
+      sleep 60
+    fi
+  done
+) < /dev/null > /dev/null 2>&1 &
+exit 0
+""".trimIndent()
+    }
+
+    private fun ensureWatchdogRunning(): Boolean {
+        val script = watchdogScript()
+        val writeCmd = "printf '%s\\n' ${shellQuote(script)} > $WATCHDOG_SCRIPT && chmod 755 $WATCHDOG_SCRIPT"
+        if (!execRoot(writeCmd, timeoutSec = 5L).ok) return false
+        execRoot("$WATCHDOG_SCRIPT < /dev/null > /dev/null 2>&1", timeoutSec = 5L)
+        return true
+    }
+
     fun stopDaemon(context: Context): Boolean {
         val bin = daemonPath(context)
         val res = execRoot(
-            "touch $WORK_DIR/run/intentional_stop; " +
-                "${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}; true",
+            "mkdir -p $WORK_DIR/run; touch $WORK_DIR/run/intentional_stop; rm -f $WORK_DIR/run/root_enabled; " +
+                "${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}; " +
+                "${shellQuote(bin)} cleanup; true",
             timeoutSec = 20L,
         )
         return res.ok
@@ -126,7 +218,10 @@ object RootShell {
 
     fun cleanupRules(context: Context): Boolean {
         val bin = daemonPath(context)
-        return execRoot("${shellQuote(bin)} cleanup", timeoutSec = 10L).ok
+        return execRoot(
+            "touch $WORK_DIR/run/intentional_stop; rm -f $WORK_DIR/run/root_enabled; ${shellQuote(bin)} cleanup",
+            timeoutSec = 10L,
+        ).ok
     }
 
     fun getRuntimeEndpoint(): JSONObject? {
@@ -164,68 +259,32 @@ object RootShell {
         }
         val bin = daemonPath(context)
         val appUid = Process.myUid()
-        val flags = buildList {
-            add("--work-dir")
-            add(WORK_DIR)
-            add("--app-uid")
-            add(appUid.toString())
-            add("--mode")
-            add(mode)
-            if (ipv6) add("--ipv6")
-            if (shareHotspot) add("--share-hotspot")
-            if (!bypassPrivate) add("--no-bypass-private")
-            if (appHome.isNotEmpty()) {
-                add("--app-home")
-                add(shellQuote(appHome))
-            }
-        }.joinToString(" ")
+        val plainFlags = launchArgsPlain(mode, ipv6, shareHotspot, bypassPrivate, appUid, appHome)
+        val prep = "mkdir -p $WORK_DIR/run && " +
+            "touch $WORK_DIR/run/root_enabled && rm -f $WORK_DIR/run/intentional_stop && " +
+            "printf '%s' ${shellQuote(bin)} > $WORK_DIR/run/daemon_bin && " +
+            "printf '%s' ${shellQuote(plainFlags)} > $WORK_DIR/run/launch_args"
+        execRoot(prep, timeoutSec = 5L)
+        ensureWatchdogRunning()
+        val d = "${'$'}"
         val script = """
-            #!/system/bin/sh
-            MODDIR=$WORK_DIR
-            BIN=${shellQuote(bin)}
-            touch "${'$'}MODDIR/run/auto_start.flag" 2>/dev/null || mkdir -p "${'$'}MODDIR/run" && touch "${'$'}MODDIR/run/auto_start.flag"
-            rm -f "${'$'}MODDIR/run/intentional_stop"
-            [ -x "${'$'}BIN" ] || exit 0
-            i=0
-            while [ "${'$'}i" -lt 60 ]; do
-              if ip -4 route show table main 2>/dev/null | grep -q '^default '; then
-                break
-              fi
-              sleep 1
-              i=${'$'}((i + 1))
-            done
-            mkdir -p "${'$'}MODDIR/run" "${'$'}MODDIR/logs" "${'$'}MODDIR/home"
-            is_daemon_running() {
-              for c in /proc/[0-9]*/cmdline; do
-                if tr '\\0' ' ' < "${'$'}c" 2>/dev/null | grep -q "libfhclash_daemon\.so.*serve"; then
-                  return 0
-                fi
-              done
-              return 1
-            }
-            nohup "${'$'}BIN" serve $flags </dev/null >>"${'$'}MODDIR/logs/daemon.log" 2>&1 &
-            (
-              sleep 20
-              if [ -f "${'$'}MODDIR/run/intentional_stop" ]; then exit 0; fi
-              n=0
-              while [ "${'$'}n" -lt 3 ]; do
-                if is_daemon_running; then
-                  sleep 30
-                  n=0
-                  continue
-                fi
-                n=${'$'}((n + 1))
-                if [ -f "${'$'}MODDIR/run/intentional_stop" ]; then exit 0; fi
-                sleep 5
-                if [ -f "${'$'}MODDIR/run/intentional_stop" ]; then exit 0; fi
-                nohup "${'$'}BIN" serve $flags </dev/null >>"${'$'}MODDIR/logs/daemon.log" 2>&1 &
-                sleep 15
-              done
-              if ! is_daemon_running; then
-                "${'$'}BIN" cleanup >/dev/null 2>&1
-              fi
-            ) </dev/null >/dev/null 2>&1 &
-        """.trimIndent()
+#!/system/bin/sh
+MODDIR=$WORK_DIR
+BIN=${shellQuote(bin)}
+mkdir -p "${d}MODDIR/run"
+touch "${d}MODDIR/run/auto_start.flag" "${d}MODDIR/run/root_enabled"
+rm -f "${d}MODDIR/run/intentional_stop"
+[ -x "${d}BIN" ] || exit 0
+i=0
+while [ "${d}i" -lt 60 ]; do
+  if ip -4 route show table main 2>/dev/null | grep -q '^default '; then
+    break
+  fi
+  sleep 1
+  i=${d}((i + 1))
+done
+$WATCHDOG_SCRIPT < /dev/null > /dev/null 2>&1
+""".trimIndent()
         val cmd = "mkdir -p /data/adb/service.d && printf '%s\\n' ${shellQuote(script)} > $BOOT_SCRIPT && chmod 755 $BOOT_SCRIPT"
         return execRoot(cmd, timeoutSec = 6L).ok
     }
@@ -244,8 +303,9 @@ object RootShell {
     }
 
     fun reloadDaemonRules(): Boolean {
+        val d = "${'$'}"
         val res = execRoot(
-            "pid=$(cat $WORK_DIR/run/daemon.pid 2>/dev/null) && [ -n \"\$pid\" ] && kill -HUP \$pid",
+            "pid=${d}(cat $WORK_DIR/run/daemon.pid 2>/dev/null) && [ -n \"${d}pid\" ] && kill -HUP ${d}pid",
             timeoutSec = 5L,
         )
         return res.ok
