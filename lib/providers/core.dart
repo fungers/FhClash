@@ -6,7 +6,6 @@ import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/root.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/app.dart';
-import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/root.dart';
 import 'package:fl_clash/state.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -51,7 +50,6 @@ Future<void> applyRootBackendMode(
   } else if (current.rootService != null) {
     await current.switchBackend(coreLib!);
     container.read(_activeRootBackendProvider.notifier).set(null);
-    await current.adoptSharedState(container.read(sharedStateProvider));
     changed = true;
   }
   if (changed && reconnect) {

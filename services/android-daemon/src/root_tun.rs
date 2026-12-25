@@ -41,20 +41,20 @@ pub fn build_tun_cleanup_commands() -> Vec<NetCommand> {
 }
 
 pub fn setup_tun_interface(ipv6: bool) {
-    let _ = run_command(NetCommand::new_ref(
+    let _ = run_command(&NetCommand::new_ref(
         "ip",
         ["addr", "replace", TUN_IPV4_CIDR, "dev", TUN_DEVICE],
     ));
     if ipv6 {
-        let _ = run_command(NetCommand::new_ref(
+        let _ = run_command(&NetCommand::new_ref(
             "ip",
             ["addr", "replace", TUN_IPV6_CIDR, "dev", TUN_DEVICE],
         ));
     }
     let mtu = TUN_MTU.to_string();
-    let _ = run_command(NetCommand::new_ref(
+    let _ = run_command(&NetCommand::new_ref(
         "ip",
-        ["link", "set", TUN_DEVICE, "mtu", &mtu, "up"],
+        ["link", "set", TUN_DEVICE, "mtu", mtu.as_str(), "up"],
     ));
 }
 
