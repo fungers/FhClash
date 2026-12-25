@@ -1,0 +1,64 @@
+[package]
+name = "fhclash-daemon"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[[bin]]
+name = "fhclash-daemon"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+concord-api = { path = "../../concord/crates/api" }
+concord-common = { path = "../../concord/crates/common", features = ["io"] }
+concord-controller = { path = "../../concord/crates/controller" }
+concord-engine = { path = "../../concord/crates/engine", features = ["script"] }
+concord-ipc = { path = "../../concord/crates/ipc" }
+concord-platform = { path = "../../concord/crates/platform" }
+concord-proto = { path = "../../concord/crates/proto" }
+concord-rpc = { path = "../../concord/crates/rpc" }
+libc = "0.2"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = { version = "0.1", features = ["std", "release_max_level_debug"] }
+tracing-subscriber = { version = "0.3", features = ["std", "registry", "fmt"] }
+log = { version = "0.4", features = ["release_max_level_debug"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.rquickjs-sys]
+opt-level = 2
+
+[patch.crates-io]
+cpufeatures = { path = "../../concord/vendor/cpufeatures" }
+gotatun = { path = "../../concord/vendor/gotatun" }
+h3 = { path = "../../concord/vendor/h3" }
+h3-quinn = { path = "../../concord/vendor/h3-quinn" }
+boring = { path = "../../concord/vendor/boring" }
+h2 = { path = "../../concord/vendor/h2" }
+tun-rs = { path = "../../concord/vendor/tun-rs" }
+quinn = { path = "../../concord/vendor/quinn" }
+quinn-proto = { path = "../../concord/vendor/quinn-proto" }
+shadowsocks = { path = "../../concord/vendor/shadowsocks" }
+mio = { path = "../../concord/vendor/mio" }
+tokio = { path = "../../concord/vendor/tokio" }
+rustls = { path = "../../concord/vendor/rustls" }

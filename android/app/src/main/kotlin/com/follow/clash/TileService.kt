@@ -6,11 +6,13 @@ import android.service.quicksettings.Tile
 import com.follow.clash.common.QuickAction
 import com.follow.clash.common.quickIntent
 import com.follow.clash.common.toPendingIntent
+import com.follow.clash.root.RootShell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class TileService : android.service.quicksettings.TileService() {
     private var scope: CoroutineScope? = null
@@ -21,7 +23,18 @@ class TileService : android.service.quicksettings.TileService() {
         // Not Main.immediate: the state is published under the run lock, and updateTile calls the system.
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Main).also { scope ->
             scope.launch {
-                ServiceState.tileState.collect(::updateTile)
+                val rootActive = withContext(Dispatchers.IO) { RootShell.isRootModeActive() }
+                if (rootActive) {
+                    updateTile(TileState.ACTIVE)
+                }
+                ServiceState.tileState.collect { tileState ->
+                    val effective = if (tileState == TileState.INACTIVE && withContext(Dispatchers.IO) { RootShell.isRootModeActive() }) {
+                        TileState.ACTIVE
+                    } else {
+                        tileState
+                    }
+                    updateTile(effective)
+                }
             }
         }
     }
@@ -31,7 +44,16 @@ class TileService : android.service.quicksettings.TileService() {
     // the panel open after a tap.
     override fun onClick() {
         super.onClick()
-        openQuickAction()
+        val tileScope = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        tileScope.launch {
+            val active = withContext(Dispatchers.IO) { RootShell.isRootModeActive() }
+            if (active) {
+                withContext(Dispatchers.IO) { RootShell.stopDaemon(applicationContext) }
+                withContext(Dispatchers.Main) { updateTile(TileState.INACTIVE) }
+            } else {
+                withContext(Dispatchers.Main) { openQuickAction() }
+            }
+        }
     }
 
     override fun onStopListening() {

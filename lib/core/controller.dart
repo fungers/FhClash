@@ -70,6 +70,11 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     _ => null,
   };
 
+  CoreRootService? get rootService => switch (_backend) {
+    final CoreRootService root => root,
+    _ => null,
+  };
+
   Future<void> init(int version) async {
     await ensureHomeDir();
     await initGeo();
@@ -177,8 +182,11 @@ extension type CoreController._(CoreBackend _backend) implements CoreBackend {
     Future<void> Function()? preloadInvoke,
     int? generation,
   }) async {
+    final effectiveProfile = _backend is CoreRootService
+        ? withRootPatch(profile)
+        : profile;
     final apply = api.applyConfig(
-      profile: profile,
+      profile: effectiveProfile,
       selection: selection,
       options: coreOptionsArgOf(options),
       host: host,

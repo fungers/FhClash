@@ -1,0 +1,233 @@
+name: android-root-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_platform:
+        description: Android target platform
+        required: false
+        default: android-arm64
+        type: choice
+        options:
+          - android-arm64
+          - android-arm
+          - android-x64
+  push:
+    branches:
+      - main
+      - feat/android-root-daemon
+    tags:
+      - 'v1.*'
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+  GO_VERSION: '1.27.3'
+  NDK_VERSION: r28c
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+
+jobs:
+  check-daemon:
+    name: Check Root Daemon
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          components: rustfmt, clippy
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/android-daemon
+
+      - name: Run daemon tests
+        run: cargo test --manifest-path services/android-daemon/Cargo.toml
+
+  check-dart:
+    name: Check Flutter & Root Layer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run Root tests and lint gates
+        run: |
+          flutter test \
+            test/models/root_config_test.dart \
+            test/lint/superellipse_corners_test.dart \
+            test/lint/typography_test.dart \
+            test/lint/dead_file_test.dart \
+            test/lint/disposable_field_test.dart \
+            test/lint/length_unit_test.dart
+
+  build-android:
+    name: Build Android Root APK
+    needs: [check-daemon, check-dart]
+    if: always() && needs.check-daemon.result == 'success' && needs.check-dart.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            raw="${GITHUB_REF_NAME#v}"
+            committed="$(sed -n 's/^version: .*+\([0-9]*\)$/\1/p' pubspec.yaml)"
+            build="$(date -u +%Y%m%d%H)"
+            if ((build <= ${committed:-0})); then
+              build=$((committed + 1))
+            fi
+            sed -i "s/^version: .*/version: ${raw}+${build}/" pubspec.yaml
+            echo "version=${raw}" >> "$GITHUB_OUTPUT"
+          else
+            raw="$(sed -n 's/^version: \([^+]*\)+.*/\1/p' pubspec.yaml)"
+            echo "version=${raw}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.0'
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Fetch CA certificates
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Configure Android signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          if [[ -n "$KEYSTORE_BASE64" && -n "$SIGNING_KEY_ALIAS" && -n "$SIGNING_STORE_PASSWORD" && -n "$SIGNING_KEY_PASSWORD" ]]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > android/app/keystore.jks
+            chmod 600 android/app/keystore.jks
+            {
+              printf 'keyAlias=%s\n' "$SIGNING_KEY_ALIAS"
+              printf 'storePassword=%s\n' "$SIGNING_STORE_PASSWORD"
+              printf 'keyPassword=%s\n' "$SIGNING_KEY_PASSWORD"
+            } >> android/local.properties
+          else
+            pass="fhclash-ci-pass"
+            keytool -genkeypair -v \
+              -keystore android/app/keystore.jks \
+              -storepass "$pass" \
+              -keypass "$pass" \
+              -alias fhclash \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=FhClash, OU=Root, O=FhClash, C=CN"
+            {
+              printf 'keyAlias=fhclash\n'
+              printf 'storePassword=%s\n' "$pass"
+              printf 'keyPassword=%s\n' "$pass"
+            } >> android/local.properties
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build APK
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          TARGET_PLATFORM: ${{ github.event.inputs.target_platform || 'android-arm64' }}
+        shell: bash
+        run: |
+          flutter build apk --release --target-platform "$TARGET_PLATFORM"
+          mkdir -p dist
+          arch_label="${TARGET_PLATFORM#android-}"
+          apk_name="FhClash-v${{ steps.ver.outputs.version }}-${arch_label}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/${apk_name}"
+          echo "APK built: dist/${apk_name}"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fhclash-root-apk
+          path: dist/*.apk
+          overwrite: true
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v1.')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
+          generate_release_notes: true

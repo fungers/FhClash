@@ -10,6 +10,7 @@ import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/providers/action.dart';
 import 'package:fl_clash/providers/config.dart';
 import 'package:fl_clash/providers/mitm.dart';
+import 'package:fl_clash/providers/root.dart';
 import 'package:fl_clash/views/config/override.dart';
 import 'package:fl_clash/views/config/tun.dart';
 import 'package:fl_clash/widgets/widgets.dart';
@@ -625,6 +626,108 @@ class NetworkOptionsSection extends ConsumerWidget {
   }
 }
 
+class RootKernelSection extends ConsumerWidget {
+  const RootKernelSection({super.key});
+
+  String _envSubtitle(AsyncValue<RootEnvironment> envAsync) {
+    return envAsync.when(
+      loading: () => '正在检测 Root 与内核支持...',
+      error: (err, _) => '检测失败：$err',
+      data: (env) {
+        if (!env.hasRoot) {
+          return '未检测到 Root 权限（请授权或使用传统 VPN 模式）';
+        }
+        final cap = env.tproxySupported
+            ? 'TPROXY 就绪'
+            : (env.tunSupported ? '仅支持 Root TUN' : '未检测到 TUN/TPROXY');
+        final state = env.daemonRunning
+            ? '守护运行中（PID ${env.daemonPid ?? 0}，${env.activeMode?.daemonArg ?? ''}）'
+            : '守护未启动';
+        return '$cap · $state';
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final config = ref.watch(rootConfigProvider);
+    final envAsync = ref.watch(rootEnvironmentProvider);
+    final env = envAsync.value;
+    final running = env?.daemonRunning ?? false;
+    final configNotifier = ref.read(rootConfigProvider.notifier);
+    final envNotifier = ref.read(rootEnvironmentProvider.notifier);
+    return generateSection(
+      title: 'Root 内核模式（无 VPN 图标）',
+      items: [
+        ListItem(
+          title: const Text('Root 环境与守护状态'),
+          subtitle: Text(_envSubtitle(envAsync)),
+          onTap: () => unawaited(envNotifier.refresh()),
+        ),
+        ListItem<RootProxyMode>.options(
+          title: const Text('透明代理模式'),
+          subtitle: Text(config.mode.label),
+          options: RootProxyMode.values,
+          value: config.mode,
+          textBuilder: (mode) => mode.label,
+          onChanged: (mode) => unawaited(configNotifier.setMode(mode)),
+        ),
+        if (config.mode.isRoot) ...[
+          ListItem.toggle(
+            title: const Text('后台常驻守护进程'),
+            subtitle: const Text('独立于 App 运行，划掉后台或强行停止不断网'),
+            value: running,
+            onChanged: (enabled) => unawaited(
+              enabled ? envNotifier.startDaemon() : envNotifier.stopDaemon(),
+            ),
+          ),
+          ListItem.toggle(
+            title: const Text('开机自动启动'),
+            subtitle: const Text('写入 /data/adb/service.d（兼容 Magisk / KernelSU / APatch）'),
+            value: config.bootAutoStart,
+            onChanged: (enabled) =>
+                unawaited(configNotifier.setBootAutoStart(enabled)),
+          ),
+          ListItem.toggle(
+            title: const Text('热点共享代理'),
+            subtitle: const Text('关闭时热点设备直连原生网络；开启后共享代理流量'),
+            value: config.shareHotspot,
+            onChanged: (enabled) =>
+                unawaited(configNotifier.setShareHotspot(enabled)),
+          ),
+          ListItem.toggle(
+            title: const Text('IPv6 透明代理'),
+            subtitle: const Text('关闭时仅在代理出口拦截 IPv6，不影响 VoLTE / IMS 通话'),
+            value: config.ipv6,
+            onChanged: (enabled) => unawaited(configNotifier.setIpv6(enabled)),
+          ),
+          ListItem.toggle(
+            title: const Text('绕过局域网与保留地址'),
+            subtitle: const Text('局域网设备与内网地址直连，不进入代理内核'),
+            value: config.bypassPrivate,
+            onChanged: (enabled) =>
+                unawaited(configNotifier.setBypassPrivate(enabled)),
+          ),
+          ListItem(
+            title: const Text('同步分应用黑白名单'),
+            subtitle: const Text('将当前分应用规则及多开分身 UID 同步给 Root 守护'),
+            onTap: () {
+              final ac = ref.read(vpnSettingProvider).accessControlProps;
+              unawaited(configNotifier.syncAccessControl(ac));
+            },
+          ),
+          ListItem(
+            title: const Text('一键重置网络规则'),
+            subtitle: const Text('紧急清空残留 iptables / ip rule，恢复直连网络'),
+            onTap: () => unawaited(envNotifier.cleanupRules()),
+          ),
+        ],
+      ],
+      footer: '划掉 App 后台仅断开界面遥控连接，后台 Root 守护会持续稳定运行；只有点击停止才会关闭代理并清理规则。',
+    );
+  }
+}
+
 class NetworkListView extends StatelessWidget {
   const NetworkListView({super.key});
 
@@ -632,6 +735,7 @@ class NetworkListView extends StatelessWidget {
   Widget build(BuildContext context) {
     return SectionsView(
       children: [
+        if (system.isAndroid) const RootKernelSection(),
         if (system.isAndroid) const VpnSections(),
         if (system.isDesktop) const SystemProxySection(),
         const NetworkOptionsSection(),

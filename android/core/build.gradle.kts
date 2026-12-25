@@ -212,13 +212,41 @@ abstract class CargoBuild : DefaultTask() {
             }
             val manifest = JsonSlurper().parse(dist.resolve("dist.json")) as Map<*, *>
             val published = listOf("core", "tsnet").map { dist.resolve((manifest[it] as Map<*, *>)["file"] as String) }
-            built += abi to published + target.resolve("$triple/release/libcore_jni.so")
+            val daemonManifest = checkout.resolve("services/android-daemon/Cargo.toml")
+            val daemonTarget = target.resolve("$triple/release/fhclash-daemon")
+            if (daemonManifest.exists()) {
+                execOperations.exec {
+                    ndkEnvironment()
+                    environment("GO", goExecutable.get())
+                    environment(
+                        "CARGO_ENCODED_RUSTFLAGS",
+                        (rustflags + prefixes.map { (from, to) -> "--remap-path-prefix=$from=$to" }).joinToString("\u001f"),
+                    )
+                    listOf("CFLAGS", "CXXFLAGS").map { "${it}_$underscored" }.forEach { name ->
+                        environment(name, (listOfNotNull(System.getenv(name)) + fileMaps + "-DNDEBUG").joinToString(" "))
+                    }
+                    workingDir(daemonManifest.parentFile)
+                    commandLine(cargoExecutable.get(), "build", "--release", "--target", triple)
+                }
+            }
+            val abiFiles = mutableListOf<File>()
+            abiFiles += published
+            abiFiles += target.resolve("$triple/release/libcore_jni.so")
+            if (daemonTarget.exists()) {
+                abiFiles += daemonTarget
+            }
+            built += abi to abiFiles
         }
         // Only this run's ABIs, and only their named files, so nothing from an earlier selection stays;
         // copyTo fails on a missing source where a copy spec would skip it.
         val out = outputDirectory.get().asFile
         fileSystemOperations.delete { delete(out) }
-        built.forEach { (abi, files) -> files.forEach { it.copyTo(out.resolve("$abi/${it.name}"), overwrite = true) } }
+        built.forEach { (abi, files) ->
+            files.forEach { file ->
+                val targetName = if (file.name == "fhclash-daemon") "libfhclash_daemon.so" else file.name
+                file.copyTo(out.resolve("$abi/$targetName"), overwrite = true)
+            }
+        }
     }
 
     private fun rustc(vararg args: String): String {
