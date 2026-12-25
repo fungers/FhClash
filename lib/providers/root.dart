@@ -1,6 +1,7 @@
 import 'package:fl_clash/common/common.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/root.dart';
+import 'package:fl_clash/providers/action.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class RootConfigNotifier extends Notifier<RootConfig> {
@@ -11,6 +12,10 @@ class RootConfigNotifier extends Notifier<RootConfig> {
   }
 
   Future<void> _load() async {
+    await loadSaved();
+  }
+
+  Future<void> loadSaved() async {
     final saved = await preferences.getRootConfig();
     state = saved;
     final access = await preferences.getRootAccess();
@@ -23,9 +28,13 @@ class RootConfigNotifier extends Notifier<RootConfig> {
   }
 
   Future<void> setMode(RootProxyMode mode) async {
+    final prev = state.mode;
     await _save(state.copyWith(mode: mode));
-    if (mode.isRoot) {
-      await restartIfRunning();
+    if (prev == mode) return;
+    if (!mode.isRoot) {
+      await ref.read(rootEnvironmentProvider.notifier).stopDaemon();
+      await rootPlugin?.cleanupRules();
+      await ref.read(rootEnvironmentProvider.notifier).refresh();
     }
   }
 
@@ -60,7 +69,10 @@ class RootConfigNotifier extends Notifier<RootConfig> {
     }
     final notifier = ref.read(rootEnvironmentProvider.notifier);
     await notifier.stopDaemon();
-    await notifier.startDaemon();
+    if (state.mode.isRoot) {
+      await notifier.startDaemon();
+      await ref.read(coreActionProvider.notifier).restartCore();
+    }
   }
 }
 

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use crate::config::{
     AccessControl, AccessControlMode, DNS_PORT, SELF_MARK, TPROXY_MARK, TPROXY_PORT,
-    TPROXY_ROUTE_TABLE, TUN_DEVICE,
+    TPROXY_ROUTE_TABLE, TPROXY_V6_PORT, TUN_DEVICE,
 };
 
 pub const CHAIN_LOCAL: &str = "FHCLASH_LOCAL";
@@ -70,6 +70,7 @@ impl NetCommand {
 #[derive(Clone, Debug)]
 pub struct TproxySpec {
     pub tproxy_port: u16,
+    pub tproxy_v6_port: u16,
     pub dns_port: u16,
     pub self_mark: u32,
     pub tproxy_mark: u32,
@@ -85,6 +86,7 @@ impl Default for TproxySpec {
     fn default() -> Self {
         Self {
             tproxy_port: TPROXY_PORT,
+            tproxy_v6_port: TPROXY_V6_PORT,
             dns_port: DNS_PORT,
             self_mark: SELF_MARK,
             tproxy_mark: TPROXY_MARK,
@@ -104,8 +106,8 @@ pub fn run_command(cmd: &NetCommand) -> bool {
     while i < cmd.args.len() {
         if cmd.args[i] == "-w" {
             args.push("-w".into());
-            if i + 1 < cmd.args.len() && !cmd.args[i + 1].starts_with('-') {
-                args.push("5".into());
+            args.push("5".into());
+            if i + 1 < cmd.args.len() && cmd.args[i + 1].chars().all(|c| c.is_ascii_digit()) {
                 i += 1;
             }
         } else {
@@ -178,19 +180,8 @@ pub fn build_cleanup_commands() -> Vec<NetCommand> {
         cmds.push(NetCommand::new(
             tool,
             [
-                "-w",
-                "5",
-                "-t",
-                "mangle",
-                "-D",
-                "PREROUTING",
-                "-p",
-                "tcp",
-                "-m",
-                "socket",
-                "--transparent",
-                "-j",
-                CHAIN_DIVERT,
+                "-w", "5", "-t", "mangle", "-D", "PREROUTING", "-p", "tcp", "-m", "socket",
+                "--transparent", "-j", CHAIN_DIVERT,
             ],
         ));
         for (table, parent, chain) in [
@@ -199,11 +190,35 @@ pub fn build_cleanup_commands() -> Vec<NetCommand> {
             ("mangle", "PREROUTING", CHAIN_DIVERT),
             ("mangle", "OUTPUT", CHAIN_DNS),
             ("nat", "OUTPUT", CHAIN_DNS),
-            ("nat", "PREROUTING", CHAIN_DNS),
         ] {
             cmds.push(NetCommand::new(
                 tool,
                 ["-w", "5", "-t", table, "-D", parent, "-j", chain],
+            ));
+        }
+        cmds.push(NetCommand::new(
+            tool,
+            ["-w", "5", "-t", "nat", "-D", "PREROUTING", "-j", CHAIN_DNS],
+        ));
+        for proto in ["udp", "tcp"] {
+            cmds.push(NetCommand::new(
+                tool,
+                [
+                    "-w", "5", "-t", "nat", "-D", "PREROUTING", "-p", proto, "--dport", "53",
+                    "-j", "REDIRECT", "--to-ports", "1053",
+                ],
+            ));
+        }
+        cmds.push(NetCommand::new(
+            tool,
+            [
+                "-w", "5", "-t", "mangle", "-D", "PREROUTING", "-i", "lo", "-j", CHAIN_EXTERNAL,
+            ],
+        ));
+        for pattern in TETHER_IFACE_PATTERNS {
+            cmds.push(NetCommand::new(
+                tool,
+                ["-w", "5", "-t", "mangle", "-D", "PREROUTING", "-i", pattern, "-j", CHAIN_EXTERNAL],
             ));
         }
         for (table, chain) in [
@@ -218,32 +233,13 @@ pub fn build_cleanup_commands() -> Vec<NetCommand> {
         }
         cmds.push(NetCommand::new(
             tool,
-            [
-                "-w",
-                "5",
-                "-t",
-                "mangle",
-                "-D",
-                "OUTPUT",
-                "-o",
-                TUN_DEVICE,
-                "-j",
-                "RETURN",
-            ],
+            ["-w", "5", "-D", "OUTPUT", "-o", TUN_DEVICE, "-j", "RETURN"],
         ));
     }
     cmds.push(NetCommand::new(
         "ip6tables",
         [
-            "-w",
-            "5",
-            "-D",
-            "OUTPUT",
-            "-o",
-            TUN_DEVICE,
-            "-j",
-            "REJECT",
-            "--reject-with",
+            "-w", "5", "-D", "OUTPUT", "-o", TUN_DEVICE, "-j", "REJECT", "--reject-with",
             "icmp6-port-unreachable",
         ],
     ));
@@ -254,18 +250,14 @@ pub fn build_cleanup_commands() -> Vec<NetCommand> {
     let mark_hex = format!("0x{TPROXY_MARK:x}");
     let table_str = TPROXY_ROUTE_TABLE.to_string();
     for fam in ["-4", "-6"] {
-        cmds.push(NetCommand::new(
-            "ip",
-            [fam, "rule", "del", "pref", "100"],
-        ));
-        cmds.push(NetCommand::new(
-            "ip",
-            [fam, "rule", "del", "fwmark", &mark_hex, "lookup", &table_str],
-        ));
-        cmds.push(NetCommand::new(
-            "ip",
-            [fam, "route", "flush", "table", &table_str],
-        ));
+        for _ in 0..8 {
+            cmds.push(NetCommand::new("ip", [fam, "rule", "del", "pref", "100"]));
+            cmds.push(NetCommand::new(
+                "ip",
+                [fam, "rule", "del", "fwmark", &mark_hex, "lookup", &table_str],
+            ));
+        }
+        cmds.push(NetCommand::new("ip", [fam, "route", "flush", "table", &table_str]));
     }
     cmds
 }
@@ -281,28 +273,20 @@ pub fn build_setup_commands(spec: &TproxySpec) -> Vec<NetCommand> {
 
     cmds.push(NetCommand::new(
         "ip",
-        [
-            "-4", "rule", "add", "pref", "100", "fwmark", &tproxy_mark_mask, "lookup", &table,
-        ],
+        ["-4", "rule", "add", "pref", "100", "fwmark", &tproxy_mark_mask, "lookup", &table],
     ));
     cmds.push(NetCommand::new(
         "ip",
-        [
-            "-4", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", &table,
-        ],
+        ["-4", "route", "add", "local", "0.0.0.0/0", "dev", "lo", "table", &table],
     ));
     if spec.ipv6 {
         cmds.push(NetCommand::new(
             "ip",
-            [
-                "-6", "rule", "add", "pref", "100", "fwmark", &tproxy_mark_mask, "lookup", &table,
-            ],
+            ["-6", "rule", "add", "pref", "100", "fwmark", &tproxy_mark_mask, "lookup", &table],
         ));
         cmds.push(NetCommand::new(
             "ip",
-            [
-                "-6", "route", "add", "local", "::/0", "dev", "lo", "table", &table,
-            ],
+            ["-6", "route", "add", "local", "::/0", "dev", "lo", "table", &table],
         ));
     }
 
@@ -319,6 +303,7 @@ pub fn build_setup_commands(spec: &TproxySpec) -> Vec<NetCommand> {
         false,
     );
     if spec.ipv6 {
+        let tproxy_v6_port = spec.tproxy_v6_port.to_string();
         build_family_rules(
             &mut cmds,
             "ip6tables",
@@ -326,7 +311,7 @@ pub fn build_setup_commands(spec: &TproxySpec) -> Vec<NetCommand> {
             &self_mark,
             &tproxy_mark,
             &tproxy_mark_mask,
-            &tproxy_port,
+            &tproxy_v6_port,
             &dns_port,
             spec,
             true,
@@ -348,7 +333,6 @@ fn build_family_rules(
     spec: &TproxySpec,
     is_v6: bool,
 ) {
-    let local_ip = if is_v6 { "::1" } else { "127.0.0.1" };
     cmds.push(NetCommand::new(tool, ["-w", "-t", "mangle", "-N", CHAIN_DIVERT]));
     cmds.push(NetCommand::new(
         tool,
@@ -396,6 +380,10 @@ fn build_family_rules(
         tool,
         ["-w", "-t", "mangle", "-A", CHAIN_EXTERNAL, "-m", "mark", "--mark", self_mark, "-j", "RETURN"],
     ));
+    cmds.push(NetCommand::new(
+        tool,
+        ["-w", "-t", "mangle", "-A", CHAIN_EXTERNAL, "-o", "lo", "-m", "mark", "!", "--mark", tproxy_mark_mask, "-j", "RETURN"],
+    ));
     if spec.bypass_private {
         for cidr in reserved {
             cmds.push(NetCommand::new(
@@ -428,10 +416,22 @@ fn build_family_rules(
         cmds.push(NetCommand::new(
             tool,
             [
-                "-w", "-t", "mangle", "-A", CHAIN_EXTERNAL, "-p", proto, "-j", "TPROXY",
-                "--on-ip", local_ip, "--on-port", tproxy_port, "--tproxy-mark", tproxy_mark_mask,
+                "-w", "-t", "mangle", "-A", CHAIN_EXTERNAL, "-p", proto, "-m", "mark",
+                "--mark", tproxy_mark_mask, "-j", "TPROXY",
+                "--on-port", tproxy_port, "--tproxy-mark", tproxy_mark_mask,
             ],
         ));
+    }
+    if spec.share_hotspot {
+        for proto in ["tcp", "udp"] {
+            cmds.push(NetCommand::new(
+                tool,
+                [
+                    "-w", "-t", "mangle", "-A", CHAIN_EXTERNAL, "-p", proto, "-j", "TPROXY",
+                    "--on-port", tproxy_port, "--tproxy-mark", tproxy_mark_mask,
+                ],
+            ));
+        }
     }
 
     cmds.push(NetCommand::new(
@@ -443,29 +443,28 @@ fn build_family_rules(
     ));
     cmds.push(NetCommand::new(
         tool,
-        ["-w", "-t", "mangle", "-A", "PREROUTING", "-j", CHAIN_EXTERNAL],
+        ["-w", "-t", "mangle", "-A", "PREROUTING", "-i", "lo", "-j", CHAIN_EXTERNAL],
     ));
+    if spec.share_hotspot {
+        for pattern in TETHER_IFACE_PATTERNS {
+            cmds.push(NetCommand::new(
+                tool,
+                ["-w", "-t", "mangle", "-A", "PREROUTING", "-i", pattern, "-j", CHAIN_EXTERNAL],
+            ));
+        }
+        for iface in &spec.tether_ifaces {
+            cmds.push(NetCommand::new(
+                tool,
+                ["-w", "-t", "mangle", "-A", "PREROUTING", "-i", iface, "-j", CHAIN_EXTERNAL],
+            ));
+        }
+    }
     cmds.push(NetCommand::new(
         tool,
         ["-w", "-t", "mangle", "-A", "OUTPUT", "-j", CHAIN_LOCAL],
     ));
 
     if is_v6 {
-        cmds.push(NetCommand::new(tool, ["-w", "-t", "mangle", "-N", CHAIN_DNS]));
-        push_dns_rules(
-            cmds,
-            tool,
-            "mangle",
-            &spec.access_control,
-            self_mark,
-            true,
-            dns_port,
-            &tproxy_mark_mask,
-        );
-        cmds.push(NetCommand::new(
-            tool,
-            ["-w", "-t", "mangle", "-A", "OUTPUT", "-j", CHAIN_DNS],
-        ));
         return;
     }
     cmds.push(NetCommand::new(tool, ["-w", "-t", "nat", "-N", CHAIN_DNS]));
@@ -484,14 +483,18 @@ fn build_family_rules(
         ["-w", "-t", "nat", "-A", "OUTPUT", "-j", CHAIN_DNS],
     ));
     if spec.share_hotspot {
-        cmds.push(NetCommand::new(
-            tool,
-            ["-w", "-t", "nat", "-A", "PREROUTING", "-j", CHAIN_DNS],
-        ));
+        for proto in ["udp", "tcp"] {
+            cmds.push(NetCommand::new(
+                tool,
+                [
+                    "-w", "-t", "nat", "-A", "PREROUTING", "-p", proto, "--dport", "53",
+                    "-j", "REDIRECT", "--to-ports", dns_port,
+                ],
+            ));
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_dns_rules(
     cmds: &mut Vec<NetCommand>,
     tool: &str,
@@ -502,16 +505,17 @@ fn push_dns_rules(
     dns_port: &str,
     tproxy_mark_mask: &str,
 ) {
-    let push = |cmds: &mut Vec<NetCommand>, extra: Vec<String>| {
+    let push = |cmds: &mut Vec<NetCommand>, extra: Vec<&str>| {
         let mut args = vec![
             "-w".to_string(), "-t".to_string(), table.to_string(), "-A".to_string(), CHAIN_DNS.to_string(),
         ];
-        args.extend(extra);
+        args.extend(extra.into_iter().map(String::from));
         cmds.push(NetCommand::new(tool, args));
     };
-    push(cmds, vec!["-m", "mark", "--mark", self_mark, "-j", "RETURN"].into_iter().map(String::from).collect());
+    push(cmds, vec!["-m", "mark", "--mark", self_mark, "-j", "RETURN"]);
+    push(cmds, vec!["-o", "lo", "-j", "RETURN"]);
     for uid in SYSTEM_BYPASS_UIDS {
-        push(cmds, vec!["-m", "owner", "--uid-owner", &uid.to_string(), "-j", "RETURN"].into_iter().map(String::from).collect());
+        push(cmds, vec!["-m", "owner", "--uid-owner", &uid.to_string(), "-j", "RETURN"]);
     }
     let redirect_for = |uid: Option<u32>, proto: &str| -> Vec<String> {
         let mut a: Vec<String> = Vec::new();
@@ -529,23 +533,29 @@ fn push_dns_rules(
     match ac.mode {
         AccessControlMode::All => {
             for proto in ["udp", "tcp"] {
-                push(cmds, redirect_for(None, proto));
+                let args = redirect_for(None, proto);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                push(cmds, refs);
             }
         }
         AccessControlMode::Whitelist => {
             for uid in &ac.uids {
                 for proto in ["udp", "tcp"] {
-                    push(cmds, redirect_for(Some(*uid), proto));
+                    let args = redirect_for(Some(*uid), proto);
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    push(cmds, refs);
                 }
             }
-            push(cmds, vec!["-j", "RETURN"].into_iter().map(String::from).collect());
+            push(cmds, vec!["-j", "RETURN"]);
         }
         AccessControlMode::Blacklist => {
             for uid in &ac.uids {
-                push(cmds, vec!["-m", "owner", "--uid-owner", &uid.to_string(), "-j", "RETURN"].into_iter().map(String::from).collect());
+                push(cmds, vec!["-m", "owner", "--uid-owner", &uid.to_string(), "-j", "RETURN"]);
             }
             for proto in ["udp", "tcp"] {
-                push(cmds, redirect_for(None, proto));
+                let args = redirect_for(None, proto);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                push(cmds, refs);
             }
         }
     }
@@ -646,6 +656,22 @@ mod tests {
     }
 
     #[test]
+    fn external_tproxy_never_intercepts_unmarked_non_tether_packets() {
+        let cmds = build_setup_commands(&TproxySpec::default());
+        let broad_prerouting = cmds.iter().any(|c| {
+            c.args.windows(3).any(|w| w == ["-A", "PREROUTING", "-j"])
+                && c.args.contains(&CHAIN_EXTERNAL.to_string())
+        });
+        assert!(!broad_prerouting, "PREROUTING must not jump to EXTERNAL for all interfaces");
+        let tproxy_rules: Vec<_> = cmds
+            .iter()
+            .filter(|c| c.args.contains(&"TPROXY".to_string()) && c.args.contains(&CHAIN_EXTERNAL.to_string()))
+            .collect();
+        assert_eq!(tproxy_rules.len(), 2);
+        assert!(tproxy_rules.iter().all(|c| c.args.contains(&"--mark".to_string())));
+    }
+
+    #[test]
     fn hotspot_bypass_present_only_when_sharing_disabled() {
         let bypass = build_setup_commands(&TproxySpec {
             share_hotspot: false,
@@ -662,7 +688,6 @@ mod tests {
             share_hotspot: true,
             ..Default::default()
         });
-        assert!(!shared.iter().any(|c| c.args.contains(&"ap+".to_string())));
         assert!(shared.iter().any(|c| {
             c.args.contains(&"nat".to_string())
                 && c.args.contains(&"PREROUTING".to_string())

@@ -8,6 +8,7 @@ pub const TPROXY_MARK: u32 = 0x2026;
 pub const TPROXY_ROUTE_TABLE: u32 = 100;
 pub const TUN_ROUTE_TABLE: u32 = 2022;
 pub const TPROXY_PORT: u16 = 7894;
+pub const TPROXY_V6_PORT: u16 = 7895;
 pub const DNS_PORT: u16 = 1053;
 pub const TUN_DEVICE: &str = "fhclash0";
 pub const TUN_IPV4_CIDR: &str = "172.19.0.1/30";

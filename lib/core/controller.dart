@@ -258,7 +258,11 @@ class CoreController implements CoreBackend {
     int? generation,
   }) async {
     final effectiveProfile = switch (_backend) {
-      final CoreRootService root => withRootPatch(profile, root.config.mode),
+      final CoreRootService root => withRootPatch(
+        profile,
+        root.config.mode,
+        ipv6: root.config.ipv6,
+      ),
       _ => profile,
     };
     final apply = api.applyConfig(
@@ -295,7 +299,29 @@ class CoreController implements CoreBackend {
   }
 
   Future<int> updateConfig(ConfigPatch patch, {int? generation}) =>
-      api.patchConfig(patch, generation: generation);
+      api.patchConfig(_withRootLivePatch(patch), generation: generation);
+
+  ConfigPatch _withRootLivePatch(ConfigPatch patch) {
+    final root = rootService;
+    if (root == null) return patch;
+    return ConfigPatch(
+      tun: const TunPatchArg(enable: false, autoRoute: false),
+      allowLan: true,
+      mixedPort: patch.mixedPort,
+      findProcessMode: patch.findProcessMode,
+      mode: patch.mode,
+      logLevel: patch.logLevel,
+      ipv6: root.config.ipv6,
+      tcpConcurrent: patch.tcpConcurrent,
+      host: patch.host,
+      unifiedDelay: patch.unifiedDelay,
+      authentication: patch.authentication,
+      geoAutoUpdate: patch.geoAutoUpdate,
+      geoUpdateInterval: patch.geoUpdateInterval,
+      geoxUrl: patch.geoxUrl,
+      options: patch.options,
+    );
+  }
 
   Future<ProfilePreview> previewProfile(
     Recipe recipe, {
@@ -303,7 +329,11 @@ class CoreController implements CoreBackend {
   }) => api.previewProfile(
     switch (_backend) {
       final CoreRootService root =>
-        withRootRecipePatch(recipe, root.config.mode),
+        withRootRecipePatch(
+          recipe,
+          root.config.mode,
+          ipv6: root.config.ipv6,
+        ),
       _ => recipe,
     },
     document: document,

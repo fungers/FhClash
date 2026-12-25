@@ -101,6 +101,8 @@ object RootShell {
         }.joinToString(" ")
         val cmd = buildString {
             append("mkdir -p $WORK_DIR/run $WORK_DIR/logs $WORK_DIR/home && ")
+            append("rm -f $WORK_DIR/run/intentional_stop && ")
+            append("${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)} && ")
             append("chmod 755 ${shellQuote(bin)} && ")
             append("nohup $args </dev/null >>$WORK_DIR/logs/daemon.log 2>&1 &")
         }
@@ -114,10 +116,12 @@ object RootShell {
 
     fun stopDaemon(context: Context): Boolean {
         val bin = daemonPath(context)
-        return execRoot(
-            "${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}",
+        val res = execRoot(
+            "touch $WORK_DIR/run/intentional_stop; " +
+                "${shellQuote(bin)} stop --work-dir ${shellQuote(WORK_DIR)}; true",
             timeoutSec = 20L,
-        ).ok
+        )
+        return res.ok
     }
 
     fun cleanupRules(context: Context): Boolean {
@@ -156,7 +160,7 @@ object RootShell {
         appHome: String = "",
     ): Boolean {
         if (!enabled) {
-            return execRoot("rm -f $BOOT_SCRIPT", timeoutSec = 5L).ok
+            return execRoot("rm -f $BOOT_SCRIPT $WORK_DIR/run/auto_start.flag", timeoutSec = 5L).ok
         }
         val bin = daemonPath(context)
         val appUid = Process.myUid()
@@ -179,6 +183,8 @@ object RootShell {
             #!/system/bin/sh
             MODDIR=$WORK_DIR
             BIN=${shellQuote(bin)}
+            touch "${'$'}MODDIR/run/auto_start.flag" 2>/dev/null || mkdir -p "${'$'}MODDIR/run" && touch "${'$'}MODDIR/run/auto_start.flag"
+            rm -f "${'$'}MODDIR/run/intentional_stop"
             [ -x "${'$'}BIN" ] || exit 0
             i=0
             while [ "${'$'}i" -lt 60 ]; do
@@ -189,7 +195,36 @@ object RootShell {
               i=${'$'}((i + 1))
             done
             mkdir -p "${'$'}MODDIR/run" "${'$'}MODDIR/logs" "${'$'}MODDIR/home"
+            is_daemon_running() {
+              for c in /proc/[0-9]*/cmdline; do
+                if tr '\\0' ' ' < "${'$'}c" 2>/dev/null | grep -q "libfhclash_daemon\.so.*serve"; then
+                  return 0
+                fi
+              done
+              return 1
+            }
             nohup "${'$'}BIN" serve $flags </dev/null >>"${'$'}MODDIR/logs/daemon.log" 2>&1 &
+            (
+              sleep 20
+              if [ -f "${'$'}MODDIR/run/intentional_stop" ]; then exit 0; fi
+              n=0
+              while [ "${'$'}n" -lt 3 ]; do
+                if is_daemon_running; then
+                  sleep 30
+                  n=0
+                  continue
+                fi
+                n=${'$'}((n + 1))
+                if [ -f "${'$'}MODDIR/run/intentional_stop" ]; then exit 0; fi
+                sleep 5
+                if [ -f "${'$'}MODDIR/run/intentional_stop" ]; then exit 0; fi
+                nohup "${'$'}BIN" serve $flags </dev/null >>"${'$'}MODDIR/logs/daemon.log" 2>&1 &
+                sleep 15
+              done
+              if ! is_daemon_running; then
+                "${'$'}BIN" cleanup >/dev/null 2>&1
+              fi
+            ) </dev/null >/dev/null 2>&1 &
         """.trimIndent()
         val cmd = "mkdir -p /data/adb/service.d && printf '%s\\n' ${shellQuote(script)} > $BOOT_SCRIPT && chmod 755 $BOOT_SCRIPT"
         return execRoot(cmd, timeoutSec = 6L).ok

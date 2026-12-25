@@ -9,14 +9,29 @@ pub fn probe_tun_support() -> bool {
     std::path::Path::new("/dev/net/tun").exists()
 }
 
+const TUN_RULE_PREFS: &[&str] = &[
+    "8920", "8930", "8990", "8995", "9000", "9001", "9002", "9003", "9010",
+];
+
+fn run_rule_del_loop(fam: &str, pref: &str) {
+    for _ in 0..256 {
+        if !run_command(&NetCommand {
+            program: "ip".into(),
+            args: vec![fam.into(), "rule".into(), "del".into(), "pref".into(), pref.into()],
+        }) {
+            break;
+        }
+    }
+}
+
 pub fn build_tun_rule_cleanup_commands() -> Vec<NetCommand> {
     let mut cmds = Vec::new();
     let table = TUN_ROUTE_TABLE.to_string();
     for fam in ["-4", "-6"] {
-        for pref in ["8920", "8930", "8990", "8995", "9000", "9001", "9002", "9003", "9010"] {
+        for pref in TUN_RULE_PREFS {
             cmds.push(NetCommand {
                 program: "ip".into(),
-                args: vec![fam.into(), "rule".into(), "del".into(), "pref".into(), pref.into()],
+                args: vec![fam.into(), "rule".into(), "del".into(), "pref".into(), (*pref).into()],
             });
         }
         cmds.push(NetCommand {
@@ -97,6 +112,10 @@ pub fn build_tun_refresh_commands(
                 program: "ip".into(),
                 args: vec![fam.into(), "rule".into(), "add".into(), "pref".into(), "8990".into(), "uidrange".into(), "1052-1052".into(), "goto".into(), "9010".into()],
             });
+            cmds.push(NetCommand {
+                program: "ip".into(),
+                args: vec![fam.into(), "rule".into(), "add".into(), "pref".into(), "8990".into(), "lookup".into(), "local_network".into(), "suppress_prefixlength".into(), "0".into()],
+            });
             for iface in tether_ifaces {
                 cmds.push(NetCommand {
                     program: "ip".into(),
@@ -116,21 +135,24 @@ pub fn build_tun_refresh_commands(
             args: vec![fam.into(), "rule".into(), "add".into(), "pref".into(), "9010".into(), "nop".into()],
         });
     }
-    cmds.push(NetCommand {
+    cmds
+}
+
+fn apply_tun_ipv6_guard(ipv6: bool) {
+    let _ = run_command(&NetCommand {
         program: "ip6tables".into(),
-        args: vec!["-w".into(), "-D".into(), "OUTPUT".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into()],
+        args: vec!["-w".into(), "5".into(), "-D".into(), "OUTPUT".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into()],
     });
-    cmds.push(NetCommand {
+    let _ = run_command(&NetCommand {
         program: "ip6tables".into(),
-        args: vec!["-w".into(), "-D".into(), "OUTPUT".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into(), "--reject-with".into(), "icmp6-port-unreachable".into()],
+        args: vec!["-w".into(), "5".into(), "-D".into(), "OUTPUT".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into(), "--reject-with".into(), "icmp6-port-unreachable".into()],
     });
     if !ipv6 {
-        cmds.push(NetCommand {
+        let _ = run_command(&NetCommand {
             program: "ip6tables".into(),
-            args: vec!["-w".into(), "-I".into(), "OUTPUT".into(), "1".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into(), "--reject-with".into(), "icmp6-port-unreachable".into()],
+            args: vec!["-w".into(), "5".into(), "-I".into(), "OUTPUT".into(), "1".into(), "-o".into(), TUN_DEVICE.into(), "-j".into(), "REJECT".into(), "--reject-with".into(), "icmp6-port-unreachable".into()],
         });
     }
-    cmds
 }
 
 fn push_uid_rules(cmds: &mut Vec<NetCommand>, fam: &str, table: &str, ac: &AccessControl) {
@@ -187,17 +209,30 @@ pub fn apply_root_tun_rules(
     static LAST_TUN_HASH: Mutex<Option<u64>> = Mutex::new(None);
     if let Ok(guard) = LAST_TUN_HASH.lock() {
         if *guard == Some(hash) {
+            apply_tun_ipv6_guard(ipv6);
             return;
         }
     }
+    for fam in ["-4", "-6"] {
+        for pref in TUN_RULE_PREFS {
+            run_rule_del_loop(fam, pref);
+        }
+    }
     run_best_effort(&cmds);
+    apply_tun_ipv6_guard(ipv6);
     if let Ok(mut guard) = LAST_TUN_HASH.lock() {
         *guard = Some(hash);
     }
 }
 
 pub fn cleanup_root_tun() {
+    for fam in ["-4", "-6"] {
+        for pref in TUN_RULE_PREFS {
+            run_rule_del_loop(fam, pref);
+        }
+    }
     run_best_effort(&build_tun_cleanup_commands());
+    apply_tun_ipv6_guard(true);
 }
 
 #[cfg(unix)]

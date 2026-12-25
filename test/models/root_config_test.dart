@@ -16,27 +16,28 @@ void main() {
 
     final encoded = defaults
         .copyWith(
-          mode: RootProxyMode.tproxy,
+          mode: RootProxyMode.vpn,
           bootAutoStart: true,
           shareHotspot: true,
           ipv6: true,
         )
         .toJson();
     final decoded = RootConfig.fromJson(encoded);
-    expect(decoded.mode, RootProxyMode.tproxy);
+    expect(decoded.mode, RootProxyMode.vpn);
     expect(decoded.bootAutoStart, isTrue);
     expect(decoded.shareHotspot, isTrue);
     expect(decoded.ipv6, isTrue);
     expect(decoded.bypassPrivate, isTrue);
   });
 
-  test('RootProxyMode parses known values and falls back to auto', () {
-    expect(RootProxyMode.fromString('tproxy'), RootProxyMode.tproxy);
-    expect(RootProxyMode.fromString('TUN'), RootProxyMode.tun);
+  test('RootProxyMode collapses legacy root modes into auto', () {
+    expect(RootProxyMode.fromString('tproxy'), RootProxyMode.auto);
+    expect(RootProxyMode.fromString('TUN'), RootProxyMode.auto);
+    expect(RootProxyMode.fromString('auto'), RootProxyMode.auto);
     expect(RootProxyMode.fromString('vpn'), RootProxyMode.vpn);
     expect(RootProxyMode.fromString('unknown'), RootProxyMode.auto);
     expect(RootProxyMode.vpn.isRoot, isFalse);
-    expect(RootProxyMode.tproxy.isRoot, isTrue);
+    expect(RootProxyMode.auto.isRoot, isTrue);
   });
 
   test('RootIpcHandshake completes mutual auth with IpcHandshake', () {
@@ -70,17 +71,26 @@ void main() {
     expect(() => client.receive(responderReply!), throwsFormatException);
   });
 
-  test('rootPatchEntries injects anti-loop mark and transparent ports', () {
-    final entries = rootPatchEntries(RootProxyMode.tproxy);
+  test('rootPatchEntries injects IPv4 listener, redir-host and sniffer', () {
+    final entries = rootPatchEntries(RootProxyMode.auto);
     final paths = entries.map((e) => e.path.join('.')).toList();
     expect(paths, contains('routing-mark'));
     expect(paths, contains('tproxy-port'));
+    expect(paths, contains('bind-address'));
     expect(paths, contains('dns.listen'));
+    expect(paths, contains('dns.enhanced-mode'));
+    expect(paths, contains('sniffer'));
     expect(paths, contains('allow-lan'));
+    expect(paths, isNot(contains('listeners')));
 
-    final tunPaths = rootPatchEntries(
-      RootProxyMode.tun,
-    ).map((e) => e.path.join('.'));
-    expect(tunPaths, isNot(contains('tproxy-port')));
+    final v6Paths = rootPatchEntries(RootProxyMode.auto, ipv6: true)
+        .map((e) => e.path.join('.'))
+        .toList();
+    expect(v6Paths, contains('listeners'));
+
+    final entriesValue = entries
+        .firstWhere((e) => e.path.join('.') == 'bind-address')
+        .value;
+    expect(entriesValue, '0.0.0.0');
   });
 }

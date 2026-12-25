@@ -187,10 +187,15 @@ fn resolve_active_mode(requested: ProxyMode) -> ProxyMode {
     }
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 fn cleanup_all() {
     cleanup_tproxy();
     root_tun::cleanup_root_tun();
+    root_tun::flush_android_dns();
 }
+
+static RULES_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn read_pid(work_dir: &Path) -> Option<u32> {
     let text = fs::read_to_string(pid_path(work_dir)).ok()?;
@@ -262,6 +267,7 @@ fn stop_daemon(work_dir: &Path) {
         }
     }
     cleanup_all();
+    let _ = fs::write(work_dir.join("run").join("intentional_stop"), b"1");
     let _ = fs::remove_file(pid_path(work_dir));
     let _ = fs::remove_file(runtime_path(work_dir));
 }
@@ -283,6 +289,8 @@ fn harden_process(work_dir: &Path) {
 }
 
 fn run_serve(cfg: DaemonConfig) -> ExitCode {
+    let _ = fs::create_dir_all(cfg.work_dir.join("run"));
+    let _ = fs::remove_file(cfg.work_dir.join("run").join("intentional_stop"));
     harden_process(&cfg.work_dir);
     cleanup_all();
 
@@ -362,11 +370,11 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
     }
 
     let active_tether = Arc::new(Mutex::new(root_tun::list_tether_interfaces()));
-    let _ = maybe_replay_and_start(&control, &cfg, active_mode).await;
-    if active_mode == ProxyMode::Tun {
-        root_tun::setup_tun_interface(cfg.ipv6);
+    let replayed = maybe_replay_and_start(&control, &cfg, active_mode).await;
+    if !replayed {
+        tracing::warn!("no saved profile replayed at startup; interception rules stay off until engine starts");
     }
-    apply_network_rules(&cfg, active_mode, &root_tun::read_standby_probe_marks(), &active_tether);
+    sync_rules_with_engine(&control, &cfg, active_mode, &active_tether);
 
     let cancel = CancellationToken::new();
     let controller_task = tokio::spawn(concord_controller::serve(
@@ -381,6 +389,7 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
     ));
     let cfg_watch = cfg.clone();
     let tether_watch = Arc::clone(&active_tether);
+    let control_watch = Arc::clone(&control);
     let netwatch_task = tokio::spawn(netwatch::run_netwatch(
         Arc::clone(&control),
         Arc::clone(&root_platform),
@@ -389,12 +398,15 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
             if let Ok(mut guard) = tether_watch.lock() {
                 *guard = ifaces.clone();
             }
-            apply_network_rules(&cfg_watch, active_mode, &marks, &Arc::new(Mutex::new(ifaces)));
+            if control_watch.engine().is_running() {
+                apply_network_rules(&cfg_watch, active_mode, &marks, &ifaces);
+            }
         },
     ));
 
     let hup_cfg = cfg.clone();
     let hup_tether = Arc::clone(&active_tether);
+    let hup_control = Arc::clone(&control);
     let hup_cancel = cancel.child_token();
     let hup_task = tokio::spawn(async move {
         #[cfg(unix)]
@@ -409,12 +421,7 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
                     () = hup_cancel.cancelled() => break,
                     v = hup.recv() => {
                         if v.is_some() {
-                            let marks = root_tun::read_standby_probe_marks();
-                            let ifaces = hup_tether
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_else(|_| root_tun::list_tether_interfaces());
-                            apply_network_rules(&hup_cfg, active_mode, &marks, &Arc::new(Mutex::new(ifaces)));
+                            sync_rules_with_engine(&hup_control, &hup_cfg, active_mode, &hup_tether);
                             tracing::info!("rules reloaded on SIGHUP");
                         } else {
                             break;
@@ -427,6 +434,24 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
         hup_cancel.cancelled().await;
     });
 
+    let guard_control = Arc::clone(&control);
+    let guard_cfg = cfg.clone();
+    let guard_tether = Arc::clone(&active_tether);
+    let guard_cancel = cancel.child_token();
+    let guard_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = guard_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    sync_rules_with_engine(&guard_control, &guard_cfg, active_mode, &guard_tether);
+                }
+            }
+        }
+    });
+
     wait_termination().await;
     cancel.cancel();
     cleanup_all();
@@ -435,10 +460,13 @@ async fn async_serve(cfg: DaemonConfig) -> ExitCode {
         let _ = ipc_task.await;
         let _ = netwatch_task.await;
         let _ = hup_task.await;
+        let _ = guard_task.await;
         control.shutdown().await;
     })
     .await;
     cleanup_all();
+    let _ = fs::write(cfg.work_dir.join("run").join("intentional_stop"), b"1");
+    RULES_ACTIVE.store(false, Ordering::SeqCst);
     let _ = fs::remove_file(pid_path(&cfg.work_dir));
     let _ = fs::remove_file(runtime_path(&cfg.work_dir));
     ExitCode::SUCCESS
@@ -460,6 +488,7 @@ async fn maybe_replay_and_start(
     if active_mode == ProxyMode::Tun {
         #[cfg(unix)]
         if let Ok(fd) = root_tun::open_tun_device(TUN_DEVICE) {
+            root_tun::setup_tun_interface(cfg.ipv6);
             let mut addrs = vec![TUN_IPV4_CIDR.to_string()];
             let mut dns = vec!["172.19.0.2".to_string()];
             if cfg.ipv6 {
@@ -480,20 +509,53 @@ async fn maybe_replay_and_start(
                 .await;
         }
     }
-    let _ = control.engine_start(Empty {}).await;
-    true
+    if !control.engine().is_running() {
+        control.engine_start(Empty {}).await.is_ok()
+    } else {
+        true
+    }
+}
+
+fn sync_rules_with_engine(
+    control: &Arc<Control>,
+    cfg: &DaemonConfig,
+    active_mode: ProxyMode,
+    tether_ifaces: &Arc<Mutex<Vec<String>>>,
+) {
+    let running = control.engine().is_running();
+    let was_active = RULES_ACTIVE.load(Ordering::SeqCst);
+    if !running {
+        if was_active {
+            tracing::warn!("core engine stopped; removing interception rules to keep direct network alive");
+            cleanup_tproxy();
+            root_tun::cleanup_root_tun();
+            root_tun::flush_android_dns();
+            RULES_ACTIVE.store(false, Ordering::SeqCst);
+        }
+        return;
+    }
+    let ifaces = tether_ifaces
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let marks = root_tun::read_standby_probe_marks();
+    if active_mode == ProxyMode::Tun && !was_active {
+        root_tun::setup_tun_interface(cfg.ipv6);
+    }
+    apply_network_rules(cfg, active_mode, &marks, &ifaces);
+    if !was_active {
+        root_tun::flush_android_dns();
+        tracing::info!("core engine running; interception rules installed");
+    }
+    RULES_ACTIVE.store(true, Ordering::SeqCst);
 }
 
 fn apply_network_rules(
     cfg: &DaemonConfig,
     active_mode: ProxyMode,
     standby_marks: &[String],
-    tether_ifaces: &Arc<Mutex<Vec<String>>>,
+    ifaces: &[String],
 ) {
-    let ifaces = tether_ifaces
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
     let ac = load_access_control(&cfg.work_dir);
     match active_mode {
         ProxyMode::Tproxy | ProxyMode::Auto => {
@@ -504,7 +566,7 @@ fn apply_network_rules(
                 share_hotspot: cfg.share_hotspot,
                 bypass_private: cfg.bypass_private,
                 access_control: ac,
-                tether_ifaces: ifaces,
+                tether_ifaces: ifaces.to_vec(),
                 ..Default::default()
             });
         }
@@ -514,7 +576,7 @@ fn apply_network_rules(
                 cfg.share_hotspot,
                 &ac,
                 standby_marks,
-                &ifaces,
+                ifaces,
             );
         }
     }

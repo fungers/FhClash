@@ -101,15 +101,6 @@ class SetupAction extends _$SetupAction
 
   @protected
   Future<void> setListening(bool on) async {
-    if (_core.rootService case final root?) {
-      if (on) {
-        await root.start();
-        await _core.api.startEngine();
-      } else {
-        await root.stopProxy();
-      }
-      return;
-    }
     await (on ? _core.api.startEngine() : _core.api.stopEngine());
   }
 

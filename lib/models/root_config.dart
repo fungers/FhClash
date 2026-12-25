@@ -22,16 +22,14 @@ enum RootProxyMode {
   bool get isRoot => this != RootProxyMode.vpn;
 
   String get label => switch (this) {
-    RootProxyMode.auto => 'Root 智能模式（TPROXY 优先，自动降级 TUN）',
-    RootProxyMode.tproxy => 'Root TPROXY 透明代理（无 VPN 图标）',
-    RootProxyMode.tun => 'Root 原生 TUN（无 VPN 图标）',
-    RootProxyMode.vpn => '传统 VPN 模式（无需 Root）',
+    RootProxyMode.auto => 'Root 智能模式（自动选择最优方案，无 VPN 图标）',
+    RootProxyMode.tproxy => 'Root 智能模式（自动选择最优方案，无 VPN 图标）',
+    RootProxyMode.tun => 'Root 智能模式（自动选择最优方案，无 VPN 图标）',
+    RootProxyMode.vpn => '传统 VPN 模式',
   };
 
   static RootProxyMode fromString(String? raw) {
     return switch (raw?.toLowerCase()) {
-      'tproxy' => RootProxyMode.tproxy,
-      'tun' => RootProxyMode.tun,
       'vpn' => RootProxyMode.vpn,
       _ => RootProxyMode.auto,
     };

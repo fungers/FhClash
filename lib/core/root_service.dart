@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:fl_clash/common/preferences.dart';
 import 'package:fl_clash/common/recipe.dart';
 import 'package:fl_clash/core/api/core_api.dart';
 import 'package:fl_clash/core/api/core_client.dart';
@@ -245,21 +246,56 @@ final class RootTcpFrameChannel implements FrameChannel {
   }
 }
 
-List<PatchEntry> rootPatchEntries(RootProxyMode mode) => [
+List<PatchEntry> rootPatchEntries(
+  RootProxyMode mode, {
+  bool ipv6 = false,
+}) => [
   const PatchEntry.replace(['routing-mark'], rootSelfMark),
   if (mode != RootProxyMode.tun)
     const PatchEntry.replace(['tproxy-port'], rootTproxyPort),
+  const PatchEntry.replace(['bind-address'], '0.0.0.0'),
   const PatchEntry.replace(['dns', 'enable'], true),
   const PatchEntry.replace(['dns', 'listen'], rootDnsListen),
+  const PatchEntry.replace(['dns', 'enhanced-mode'], 'redir-host'),
+  const PatchEntry.replace(['dns', 'ipv6'], ipv6),
+  const PatchEntry.merge(['sniffer'], {
+    'enable': true,
+    'override-destination': true,
+    'sniff': {
+      'TLS': {
+        'ports': [443, 8443],
+      },
+      'HTTP': {
+        'ports': [80, 8080, 8880],
+      },
+      'QUIC': {
+        'ports': [443],
+      },
+    },
+  }),
+  if (ipv6 && mode != RootProxyMode.tun)
+    const PatchEntry.append(['listeners'], [
+      {
+        'name': 'fhclash-tproxy-v6',
+        'type': 'tproxy',
+        'listen': '::',
+        'port': 7895,
+        'udp': true,
+      },
+    ]),
   const PatchEntry.replace(['allow-lan'], true),
   const PatchEntry.replace(['tun', 'enable'], false),
 ];
 
-ApplyProfile withRootPatch(ApplyProfile profile, RootProxyMode mode) {
+ApplyProfile withRootPatch(
+  ApplyProfile profile,
+  RootProxyMode mode, {
+  bool ipv6 = false,
+}) {
   return switch (profile) {
     ComposeProfile(:final recipe) => ComposeProfile(
       recipe.withPatch(
-        [...recipe.patch, ...rootPatchEntries(mode)],
+        [...recipe.patch, ...rootPatchEntries(mode, ipv6: ipv6)],
         hostEffects: true,
       ),
     ),
@@ -267,9 +303,13 @@ ApplyProfile withRootPatch(ApplyProfile profile, RootProxyMode mode) {
   };
 }
 
-Recipe withRootRecipePatch(Recipe recipe, RootProxyMode mode) {
+Recipe withRootRecipePatch(
+  Recipe recipe,
+  RootProxyMode mode, {
+  bool ipv6 = false,
+}) {
   return recipe.withPatch(
-    [...recipe.patch, ...rootPatchEntries(mode)],
+    [...recipe.patch, ...rootPatchEntries(mode, ipv6: ipv6)],
     hostEffects: true,
   );
 }
@@ -347,8 +387,13 @@ class CoreRootService extends CoreBackend {
         outcome: CoreLifecycleOutcome.coalesced,
       );
     }
+    await _plugin.applyAccessUids(await preferences.getRootAccess());
     final existing = await _plugin.getRuntimeEndpoint();
-    if (existing != null && existing.port > 0) {
+    if (existing != null &&
+        existing.port > 0 &&
+        (existing.activeMode == _config.mode ||
+            (_config.mode == RootProxyMode.auto &&
+                existing.activeMode != RootProxyMode.vpn))) {
       try {
         await _channel
             .connectEndpoint(existing)

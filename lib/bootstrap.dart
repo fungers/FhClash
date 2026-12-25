@@ -11,7 +11,9 @@ import 'package:fl_clash/database/migration.dart';
 import 'package:fl_clash/enum/enum.dart';
 import 'package:fl_clash/models/models.dart';
 import 'package:fl_clash/plugins/app.dart';
+import 'package:fl_clash/plugins/root.dart';
 import 'package:fl_clash/providers/providers.dart';
+import 'package:fl_clash/providers/root.dart';
 import 'package:fl_clash/state.dart';
 import 'package:fl_clash/views/disclaimer.dart';
 import 'package:fl_clash/views/navigation.dart';
@@ -181,7 +183,17 @@ class Bootstrap {
       );
     }
     logPort = globalState.addLog;
-    await applyRootBackendMode((await preferences.getRootConfig()).mode);
+    await _container.read(rootConfigProvider.notifier).loadSaved();
+    final savedRoot = await preferences.getRootConfig();
+    final env = await rootPlugin?.checkEnvironment();
+    if (savedRoot.mode.isRoot && env != null && !env.hasRoot) {
+      await _container
+          .read(rootConfigProvider.notifier)
+          .setMode(RootProxyMode.vpn);
+      await applyRootBackendMode(RootProxyMode.vpn);
+    } else {
+      await applyRootBackendMode(savedRoot.mode);
+    }
     await _container.read(coreActionProvider.notifier).startCore();
     try {
       if (!_bootDecision.isDegraded) {

@@ -666,9 +666,9 @@ class RootKernelSection extends ConsumerWidget {
           onTap: () => unawaited(envNotifier.refresh()),
         ),
         ListItem<RootProxyMode>.options(
-          title: const Text('透明代理模式'),
+          title: const Text('运行模式'),
           subtitle: Text(config.mode.label),
-          options: RootProxyMode.values,
+          options: const [RootProxyMode.auto, RootProxyMode.vpn],
           value: config.mode,
           textBuilder: (mode) => mode.label,
           onChanged: (mode) => unawaited(configNotifier.setMode(mode)),

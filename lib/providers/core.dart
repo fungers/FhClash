@@ -39,6 +39,7 @@ Future<void> applyRootBackendMode(
       existing.updateConfig(config);
       return;
     }
+    await current.switchBackend(coreLib!);
     final next = CoreRootService.create(
       plugin: rootPlugin!,
       config: config,
@@ -47,6 +48,8 @@ Future<void> applyRootBackendMode(
     container.read(_activeRootBackendProvider.notifier).set(next);
     changed = true;
   } else if (current.rootService != null) {
+    await rootPlugin?.stopDaemon();
+    await rootPlugin?.cleanupRules();
     await current.switchBackend(coreLib!);
     container.read(_activeRootBackendProvider.notifier).set(null);
     changed = true;
