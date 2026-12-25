@@ -181,7 +181,7 @@ pub fn open_tun_device(name: &str) -> std::io::Result<std::os::fd::OwnedFd> {
     let bytes = name.as_bytes();
     let len = bytes.len().min(libc::IFNAMSIZ - 1);
     req.name[..len].copy_from_slice(&bytes[..len]);
-    let rc = unsafe { libc::ioctl(raw, TUNSETIFF, &mut req) };
+    let rc = unsafe { libc::ioctl(raw, TUNSETIFF as _, &mut req) };
     if rc < 0 {
         return Err(std::io::Error::last_os_error());
     }
